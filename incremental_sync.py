@@ -152,14 +152,17 @@ def run_pipeline_with_incremental_cache(
                 summary_intent=intent,
             )
 
+            hit_commit = cached.get("last_modified_commit") or packet.last_modified_commit
+            hit_time = cached.get("last_modified_time") or packet.last_modified_time
+
             db.save_digest_node(
                 current_snap_id,
                 node,
                 content_hash=c_hash,
                 line_start=packet.line_start,
                 line_end=packet.line_end,
-                last_commit=packet.last_modified_commit,
-                last_time=packet.last_modified_time,
+                last_commit=hit_commit,
+                last_time=hit_time,
                 is_root=is_single_block_file,
             )
             l1_hits += 1
@@ -235,14 +238,16 @@ def run_pipeline_with_incremental_cache(
                     cross_references=json.loads(cached["cross_refs_json"]),
                     summary_intent=cached["summary_intent"],
                 )
+                hit_commit = cached.get("last_modified_commit") or provenance["git_commit_hash"]
+                hit_time = cached.get("last_modified_time") or provenance["git_commit_time"]
                 db.save_digest_node(
                     current_snap_id,
                     node,
                     content_hash=p_hash,
                     line_start=b_line_start,
                     line_end=b_line_end,
-                    last_commit=provenance["git_commit_hash"],
-                    last_time=provenance["git_commit_time"],
+                    last_commit=hit_commit,
+                    last_time=hit_time,
                     is_root=is_next_root,
                 )
                 higher_hits += 1

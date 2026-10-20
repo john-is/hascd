@@ -38,10 +38,14 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
     commit_time = now_iso
     git_is_dirty = 0
 
+    file_dir = str(p.parent.resolve()) if p.exists() else None
+    file_name = p.name
+
     try:
         # Check last commit of file
         r_log = subprocess.run(
-            ["git", "log", "-n", "1", "--format=%H|%cI", "--", str(file_path)],
+            ["git", "log", "-n", "1", "--format=%H|%cI", "--", file_name],
+            cwd=file_dir,
             capture_output=True,
             text=True,
             timeout=5,
@@ -53,7 +57,8 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
 
         # Check dirty state
         r_status = subprocess.run(
-            ["git", "status", "--porcelain", "--", str(file_path)],
+            ["git", "status", "--porcelain", "--", file_name],
+            cwd=file_dir,
             capture_output=True,
             text=True,
             timeout=5,
@@ -68,7 +73,8 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         if line_range and commit_hash != "UNTRACKED":
             start_l, end_l = line_range
             r_line = subprocess.run(
-                ["git", "log", "-n", "1", f"-L", f"{start_l},{end_l}:{file_path}", "--format=%H|%cI", "--no-patch"],
+                ["git", "log", "-n", "1", "-L", f"{start_l},{end_l}:{file_name}", "--format=%H|%cI", "--no-patch"],
+                cwd=file_dir,
                 capture_output=True,
                 text=True,
                 timeout=5,

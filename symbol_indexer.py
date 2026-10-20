@@ -87,57 +87,47 @@ def extract_file_symbols(
         js_parser = tree_sitter.Parser(js_lang)
         js_profile = PROFILES["javascript"]
 
-        def inspect_html_nodes(node: Node) -> None:
-            if node.type in ("text", "inline_html"):
-                raw_node = node.text.decode("utf-8", errors="replace") if node.text else ""
-                if "<script" in raw_node.lower():
-                    # Find all <script> tags
-                    for script_m in re.finditer(r"<script[^>]*>([\s\S]*?)</script>", raw_node, re.IGNORECASE):
-                        js_code = script_m.group(1)
-                        # Compute base line in file for inner JS
-                        char_offset_in_node = script_m.start(1)
-                        node_start_line = node.start_point.row + 1
-                        js_start_line = node_start_line + raw_node[:char_offset_in_node].count("\n")
+        for script_m in re.finditer(r"<script[^>]*>([\s\S]*?)</script>", source_text, re.IGNORECASE):
+            raw_js = script_m.group(1)
+            char_offset = script_m.start(1)
+            js_start_line = source_text[:char_offset].count("\n") + 1
 
-                        # Parse with Tree-sitter JS
-                        js_tree = js_parser.parse(js_code.encode("utf-8"))
-                        js_lines = js_code.splitlines()
+            # Mask embedded PHP tags with spaces to preserve line & character offsets for JS parser
+            sanitized_js = re.sub(r"<\?php[\s\S]*?\?>", lambda m: " " * len(m.group(0)), raw_js)
+            js_tree = js_parser.parse(sanitized_js.encode("utf-8"))
+            js_lines = sanitized_js.splitlines()
 
-                        def visit_js(js_node: Node) -> None:
-                            if js_node.type in js_profile.scope_roots:
-                                js_r = js_node.start_point.row
-                                js_end_r = js_node.end_point.row
-                                sig = js_lines[js_r].strip() if js_r < len(js_lines) else ""
-                                sig = sig.rstrip("{").strip()
-                                symbols.append({
-                                    "symbol_name": f"js: {sig}",
-                                    "symbol_type": "js_bridge",
-                                    "line_start": js_start_line + js_r,
-                                    "line_end": js_start_line + js_end_r,
-                                })
-                            for jc in js_node.children:
-                                visit_js(jc)
+            def visit_js(js_node: Node) -> None:
+                if js_node.type in js_profile.scope_roots:
+                    js_r = js_node.start_point.row
+                    js_end_r = js_node.end_point.row
+                    sig = js_lines[js_r].strip() if js_r < len(js_lines) else ""
+                    sig = sig.rstrip("{").strip()
+                    if sig:
+                        symbols.append({
+                            "symbol_name": f"js: {sig}",
+                            "symbol_type": "js_bridge",
+                            "line_start": js_start_line + js_r,
+                            "line_end": js_start_line + js_end_r,
+                        })
+                for jc in js_node.children:
+                    visit_js(jc)
 
-                        visit_js(js_tree.root_node)
+            visit_js(js_tree.root_node)
 
-                        # Extract AJAX endpoints and calls
-                        for ajax_m in re.finditer(
-                            r"(?:\$\.(?:ajax|post|get)\s*\(\s*['\"]([^'\"]+)['\"]|\bfetch\s*\(\s*['\"]([^'\"]+)['\"])",
-                            js_code,
-                        ):
-                            endpoint = ajax_m.group(1) or ajax_m.group(2)
-                            line_offset = js_code[: ajax_m.start()].count("\n")
-                            symbols.append({
-                                "symbol_name": f"endpoint: {endpoint}",
-                                "symbol_type": "js_bridge",
-                                "line_start": js_start_line + line_offset,
-                                "line_end": js_start_line + line_offset,
-                            })
-
-            for child in node.children:
-                inspect_html_nodes(child)
-
-        inspect_html_nodes(root_node)
+            # Extract AJAX endpoints and calls (fetch, $.ajax url, $.post/get)
+            for ajax_m in re.finditer(
+                r"(?:url\s*:\s*['\"]([^'\"]+)['\"]|\$\.(?:ajax|post|get)\s*\(\s*['\"]([^'\"]+)['\"]|\bfetch\s*\(\s*['\"]([^'\"]+)['\"])",
+                sanitized_js,
+            ):
+                endpoint = ajax_m.group(1) or ajax_m.group(2) or ajax_m.group(3)
+                line_offset = sanitized_js[: ajax_m.start()].count("\n")
+                symbols.append({
+                    "symbol_name": f"endpoint: {endpoint}",
+                    "symbol_type": "js_bridge",
+                    "line_start": js_start_line + line_offset,
+                    "line_end": js_start_line + line_offset,
+                })
 
     # Sort symbols by start line
     symbols.sort(key=lambda s: (s["line_start"] or 0, s["symbol_name"]))
