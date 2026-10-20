@@ -158,11 +158,65 @@ def slice_cst(
 
     cleaned_slices.sort(key=lambda s: s["start_byte"])
 
+    # Coalesce micro-slices (pure syntax delimiters and detached branch headers)
+    coalesced_slices = coalesce_slices(cleaned_slices, source_bytes, max_tokens=max_tokens)
+
     # Assign sequential block IDs: L1_B001, L1_B002, ...
-    for idx, s in enumerate(cleaned_slices, start=1):
+    for idx, s in enumerate(coalesced_slices, start=1):
         s["block_id"] = f"L1_B{idx:03d}"
 
-    return cleaned_slices
+    return coalesced_slices
+
+
+def coalesce_slices(
+    slices: list[dict[str, Any]],
+    source_bytes: bytes,
+    max_tokens: int,
+) -> list[dict[str, Any]]:
+    """Coalesce micro-slices (isolated syntax delimiters and detached branch headers) into adjacent blocks."""
+    if not slices:
+        return []
+
+    # Pass 1: Merge isolated closing delimiters (e.g., '}', '};', ');') backward into previous slice
+    merged: list[dict[str, Any]] = []
+    for s in slices:
+        txt = s["raw_code"].strip()
+        if txt in ("}", "};", ");") and merged:
+            prev = merged[-1]
+            prev["end_byte"] = s["end_byte"]
+            prev["line_end"] = s["line_end"]
+            prev["raw_code"] = source_bytes[prev["start_byte"] : prev["end_byte"]].decode("utf-8", errors="replace")
+            prev["ast_nodes"].extend(s["ast_nodes"])
+        else:
+            merged.append(s)
+
+    # Pass 2: Merge micro-headers or tiny fragments (tokens < 30) forward into next slice if within token budget
+    final_slices: list[dict[str, Any]] = []
+    i = 0
+    while i < len(merged):
+        curr = merged[i]
+        curr_tokens = estimate_tokens(curr["raw_code"])
+        txt = curr["raw_code"].strip()
+
+        is_micro_header = curr_tokens < 30 and (
+            txt.startswith("if") or txt.startswith("{") or txt == "{" or len(txt.splitlines()) <= 2
+        )
+
+        if is_micro_header and i + 1 < len(merged):
+            nxt = merged[i + 1]
+            nxt_tokens = estimate_tokens(nxt["raw_code"])
+            if curr_tokens + nxt_tokens <= max_tokens * 1.35:
+                nxt["start_byte"] = curr["start_byte"]
+                nxt["line_start"] = curr["line_start"]
+                nxt["raw_code"] = source_bytes[nxt["start_byte"] : nxt["end_byte"]].decode("utf-8", errors="replace")
+                nxt["ast_nodes"] = curr["ast_nodes"] + nxt["ast_nodes"]
+                i += 1
+                continue
+
+        final_slices.append(curr)
+        i += 1
+
+    return final_slices
 
 
 def render_spine_for_slice(
@@ -182,9 +236,22 @@ def render_spine_for_slice(
 
     if first_node:
         curr = first_node.parent
+        prev_child = first_node
         while curr:
             if curr.type in profile.scope_roots or curr.type in profile.branch_nodes:
-                ancestors.append(curr)
+                # If curr is an if_statement and traversal came up through its alternative branch,
+                # suppress rendering curr's 'if (...) condition' as an active ancestor condition,
+                # since the alternative (elseif / else) branch was taken instead.
+                is_alt_branch = (
+                    curr.type == "if_statement"
+                    and (
+                        prev_child == curr.child_by_field_name("alternative")
+                        or prev_child.type in ("else_if_clause", "else_clause")
+                    )
+                )
+                if not is_alt_branch:
+                    ancestors.append(curr)
+            prev_child = curr
             curr = curr.parent
 
     # Reverse to obtain top-down order (root down to active parent)

@@ -144,3 +144,40 @@ def test_slicer_deep_nesting_and_multi_language() -> None:
             r"// \.\.\. \[Lines \d+-\d+ folded -> See L1_B\w+(?:\.\.L1_B\w+)?\] \.\.\.",
             rendered_spine_window,
         ), f"Expected folded sibling marker in spine:\n{rendered_spine_window}"
+
+
+def test_micro_slice_coalescing_and_elseif_refinement() -> None:
+    """Verify that micro-slices are coalesced and alternative (elseif/else) branch spines are refined."""
+    from pathlib import Path
+
+    fixture_path = Path(__file__).parent / "fixtures" / "legacy_order_spaghetti.php"
+    assert fixture_path.is_file(), f"Fixture file not found: {fixture_path}"
+
+    source_bytes = fixture_path.read_bytes()
+    parser, profile = get_parser_and_profile(str(fixture_path))
+    tree = parser.parse(source_bytes)
+
+    slices = slice_cst(tree.root_node, source_bytes, profile, max_tokens=350)
+
+    # 1. Verify micro-slice coalescing: no slice is purely a delimiter
+    for s in slices:
+        raw_trimmed = s["raw_code"].strip()
+        assert raw_trimmed not in ("{", "}", "};", ");"), f"Slice {s['block_id']} is an uncoalesced delimiter: {raw_trimmed}"
+        assert len(raw_trimmed) > 3, f"Slice {s['block_id']} is too trivial ({raw_trimmed})"
+
+    # 2. Verify elseif branch spine refinement on the gov_contract_claim slice
+    gov_slice = next(s for s in slices if "gov_contract_claim" in s["raw_code"])
+    gov_spine = render_spine_for_slice(gov_slice, slices, source_bytes, profile)
+
+    # Must contain outer auth guard
+    assert "user_role !== 'GUEST'" in gov_spine, "Expected outer auth check in spine"
+    # Must NOT contain the alternate if branch (submit_b2b_order)
+    assert "submit_b2b_order" not in gov_spine, "Spine must not include alternate if condition for elseif branch"
+
+    # 3. Verify else branch spine refinement on unauthenticated guest slice
+    guest_slice = next(s for s in slices if "UNAUTHENTICATED" in s["raw_code"])
+    guest_spine = render_spine_for_slice(guest_slice, slices, source_bytes, profile)
+
+    # Must NOT contain the user_role !== 'GUEST' check because this is the unauthenticated else branch
+    assert "user_role !== 'GUEST'" not in guest_spine, "Spine must not include positive auth check for unauthenticated else branch"
+
