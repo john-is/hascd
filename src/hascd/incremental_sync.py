@@ -1,3 +1,5 @@
+# Copyright 2026 john-is <upmanis@hotmail.com>
+# SPDX-License-Identifier: Apache-2.0
 """Content-addressable delta re-digestion engine and pipeline coordinator for HASCD."""
 
 from __future__ import annotations
@@ -14,7 +16,12 @@ from hascd.digester_loop import (
     build_l1_prompt,
 )
 from hascd.language_profiles import get_parser_and_profile
-from hascd.storage_db import DigestDatabase, DigestNode, get_git_provenance
+from hascd.storage_db import (
+    DigestDatabase,
+    DigestNode,
+    get_git_provenance,
+    get_line_blame_map,
+)
 from hascd.symbol_indexer import extract_file_symbols
 
 
@@ -42,17 +49,34 @@ def batch_nodes(nodes: list[dict[str, Any]], max_batch_size: int = 6) -> list[li
     return batches
 
 
+def _select_latest_provenance(
+    batch: list[dict[str, Any]],
+    default_commit: str,
+    default_time: str,
+) -> tuple[str, str]:
+    """Select the most recent (commit, time) tuple across child items in batch."""
+    best_commit = ""
+    best_time = ""
+    for item in batch:
+        c_sha = item.get("last_modified_commit") or ""
+        c_time = item.get("last_modified_time") or ""
+        if c_sha and c_time >= best_time:
+            best_time = c_time
+            best_commit = c_sha
+    return (best_commit or default_commit, best_time or default_time)
+
+
 def run_pipeline_with_incremental_cache(
     file_path: str,
     db: DigestDatabase,
     llm_client: LLMClient,
     domain_hint: str = "",
     max_active_tokens: int = 900,
+    max_prompt_tokens: int = 3000,
     force: bool = False,
     override_lang: str | None = None,
 ) -> dict[str, Any]:
     """Execute the full HASCD digestion pipeline with content-addressable incremental caching."""
-    # 1. File loading & Git provenance
     p = Path(file_path)
     if not p.is_file():
         raise FileNotFoundError(f"Target source file not found: {file_path}")
@@ -60,29 +84,18 @@ def run_pipeline_with_incremental_cache(
     source_bytes = p.read_bytes()
     provenance = get_git_provenance(str(file_path))
 
-    # 2. Language Profile & CST Parsing
     parser, profile = get_parser_and_profile(str(file_path), override_lang=override_lang)
     tree = parser.parse(source_bytes)
 
-    # 3. Pass 0: Symbol Extraction
+    # Pass 0: Symbol Extraction
     all_symbols = extract_file_symbols(source_bytes, tree.root_node, profile)
 
-    # 4. Pass 1: CST Slicing
+    # Pass 1: CST Slicing
     slices = slice_cst(tree.root_node, source_bytes, profile, max_tokens=max_active_tokens)
     if not slices:
         raise ValueError(f"No code slices produced for file: {file_path}")
 
-    # Assemble SlicePackets
-    packets = create_slice_packets(
-        slices,
-        source_bytes,
-        profile,
-        all_symbols,
-        git_commit=provenance["git_commit_hash"],
-        git_time=provenance["git_commit_time"],
-    )
-
-    # 5. SQLite Snapshot
+    # SQLite Snapshot Lookup before expensive git-blame / digestion when already complete
     current_snap_id, already_complete = db.create_or_get_snapshot(
         file_path=str(file_path),
         file_sha256=provenance["file_sha256"],
@@ -93,24 +106,42 @@ def run_pipeline_with_incremental_cache(
         domain_hint=domain_hint,
     )
 
-    # Save symbols for reference
-    db.save_file_symbols(current_snap_id, all_symbols)
-
     if already_complete and not force:
         root_node = db.get_root_summary(current_snap_id)
+        existing_max_level = db.get_max_level(current_snap_id)
         return {
-            "l1_hits": len(packets),
+            "l1_hits": len(slices),
             "l1_misses": 0,
             "higher_hits": 0,
             "higher_misses": 0,
-            "max_level": 1,
+            "max_level": existing_max_level,
             "snapshot_id": current_snap_id,
             "root_summary": root_node["summary_intent"] if root_node else "",
             "provenance": provenance,
             "language": profile.name,
         }
 
-    # 6. Incremental Cache Lookup (from previous snapshot)
+    # Single-pass git blame for accurate per-slice historical provenance
+    line_blame_map = get_line_blame_map(
+        str(file_path),
+        fallback_commit=provenance["git_commit_hash"],
+        fallback_time=provenance["git_commit_time"],
+    )
+
+    packets = create_slice_packets(
+        slices,
+        source_bytes,
+        profile,
+        all_symbols,
+        git_commit=provenance["git_commit_hash"],
+        git_time=provenance["git_commit_time"],
+        line_blame_map=line_blame_map,
+    )
+
+    # Idempotently persist file symbols
+    db.save_file_symbols(current_snap_id, all_symbols)
+
+    # Incremental Cache Lookup (from previous snapshot)
     prev_snap_id = None if force else db.get_latest_previous_snapshot(str(file_path), current_snap_id)
 
     l1_cache: dict[str, dict[str, Any]] = {}
@@ -124,36 +155,32 @@ def run_pipeline_with_incremental_cache(
     higher_hits = 0
     higher_misses = 0
 
-    # 7. Level 1 Execution
+    # Level 1 Execution
     current_l1_items: list[dict[str, Any]] = []
     completed_l1_node_objects: list[DigestNode] = []
+    valid_block_ids: set[str] = set()
 
     is_single_block_file = len(packets) == 1
 
     for packet in packets:
         c_hash = packet.content_hash
-        if c_hash in l1_cache and not force:
-            # Cache HIT!
-            cached = l1_cache[c_hash]
-            preconds = json.loads(cached["preconditions_json"])
-            inputs = json.loads(cached["inputs_reads_json"])
-            mutations = json.loads(cached["mutations_effects_json"])
-            cross_refs = json.loads(cached["cross_refs_json"])
-            intent = cached["summary_intent"]
+        valid_block_ids.add(packet.block_id)
 
+        if c_hash in l1_cache and not force:
+            cached = l1_cache[c_hash]
             node = DigestNode(
                 block_id=packet.block_id,
                 level=1,
                 source_anchors=[f"L{packet.line_start}-L{packet.line_end}"],
-                preconditions=preconds,
-                inputs_and_state_reads=inputs,
-                mutations_and_side_effects=mutations,
-                cross_references=cross_refs,
-                summary_intent=intent,
+                preconditions=json.loads(cached["preconditions_json"]),
+                inputs_and_state_reads=json.loads(cached["inputs_reads_json"]),
+                mutations_and_side_effects=json.loads(cached["mutations_effects_json"]),
+                cross_references=json.loads(cached["cross_refs_json"]),
+                summary_intent=cached["summary_intent"],
             )
 
-            hit_commit = cached.get("last_modified_commit") or packet.last_modified_commit
-            hit_time = cached.get("last_modified_time") or packet.last_modified_time
+            eff_commit = cached.get("last_modified_commit") or packet.last_modified_commit
+            eff_time = cached.get("last_modified_time") or packet.last_modified_time
 
             db.save_digest_node(
                 current_snap_id,
@@ -161,23 +188,25 @@ def run_pipeline_with_incremental_cache(
                 content_hash=c_hash,
                 line_start=packet.line_start,
                 line_end=packet.line_end,
-                last_commit=hit_commit,
-                last_time=hit_time,
+                last_commit=eff_commit,
+                last_time=eff_time,
                 is_root=is_single_block_file,
             )
             l1_hits += 1
         else:
-            # Cache MISS!
             sys_p, user_p = build_l1_prompt(
                 packet,
                 domain_hint=domain_hint,
                 previous_nodes=completed_l1_node_objects[-2:],
+                max_tokens=max_prompt_tokens,
             )
             node = llm_client.generate_digest_node(sys_p, user_p)
-            # Ensure block_id and level consistency
             node.block_id = packet.block_id
             node.level = 1
             node.source_anchors = [f"L{packet.line_start}-L{packet.line_end}"]
+
+            eff_commit = packet.last_modified_commit
+            eff_time = packet.last_modified_time
 
             db.save_digest_node(
                 current_snap_id,
@@ -185,8 +214,8 @@ def run_pipeline_with_incremental_cache(
                 content_hash=c_hash,
                 line_start=packet.line_start,
                 line_end=packet.line_end,
-                last_commit=packet.last_modified_commit,
-                last_time=packet.last_modified_time,
+                last_commit=eff_commit,
+                last_time=eff_time,
                 is_root=is_single_block_file,
             )
             l1_misses += 1
@@ -199,15 +228,16 @@ def run_pipeline_with_incremental_cache(
             "line_start": packet.line_start,
             "line_end": packet.line_end,
             "summary_intent": node.summary_intent,
+            "last_modified_commit": eff_commit,
+            "last_modified_time": eff_time,
             "node": node,
         })
 
-    # 8. Level 2 to Root Synthesis
+    # Level 2 to Root Synthesis
     current_level_items = current_l1_items
     curr_level = 2
 
     while len(current_level_items) > 1:
-        # Load previous Level k nodes from prev_snapshot
         lk_cache: dict[str, dict[str, Any]] = {}
         if prev_snap_id is not None and not force:
             prev_lk_rows = db.get_nodes_by_level(prev_snap_id, curr_level)
@@ -220,13 +250,19 @@ def run_pipeline_with_incremental_cache(
 
         for b_idx, batch in enumerate(batches, start=1):
             target_id = f"L{curr_level}_B{b_idx:03d}"
+            valid_block_ids.add(target_id)
+
             p_hash = compute_parent_hash(batch)
             b_line_start = min(c["line_start"] for c in batch)
             b_line_end = max(c["line_end"] for c in batch)
             child_ids = [c["block_id"] for c in batch]
+            batch_commit, batch_time = _select_latest_provenance(
+                batch,
+                provenance["git_commit_hash"],
+                provenance["git_commit_time"],
+            )
 
             if p_hash in lk_cache and not force:
-                # Cache HIT!
                 cached = lk_cache[p_hash]
                 node = DigestNode(
                     block_id=target_id,
@@ -238,23 +274,30 @@ def run_pipeline_with_incremental_cache(
                     cross_references=json.loads(cached["cross_refs_json"]),
                     summary_intent=cached["summary_intent"],
                 )
-                hit_commit = cached.get("last_modified_commit") or provenance["git_commit_hash"]
-                hit_time = cached.get("last_modified_time") or provenance["git_commit_time"]
+                eff_commit = cached.get("last_modified_commit") or batch_commit
+                eff_time = cached.get("last_modified_time") or batch_time
                 db.save_digest_node(
                     current_snap_id,
                     node,
                     content_hash=p_hash,
                     line_start=b_line_start,
                     line_end=b_line_end,
-                    last_commit=hit_commit,
-                    last_time=hit_time,
+                    last_commit=eff_commit,
+                    last_time=eff_time,
                     is_root=is_next_root,
                 )
                 higher_hits += 1
             else:
-                # Cache MISS!
                 prev_summary = next_level_items[-1]["summary_intent"] if next_level_items else ""
-                forth_summary = batches[b_idx]["summary_intent"] if b_idx < len(batches) and "summary_intent" in batches[b_idx] else ""
+                if b_idx < len(batches):
+                    next_batch = batches[b_idx]
+                    forth_summary = "; ".join(
+                        f"{c['block_id']}: {c['summary_intent']}"
+                        for c in next_batch
+                        if c.get("summary_intent")
+                    )[:360]
+                else:
+                    forth_summary = ""
 
                 sys_p, user_p = build_higher_level_prompt(
                     target_block_id=target_id,
@@ -263,11 +306,15 @@ def run_pipeline_with_incremental_cache(
                     domain_hint=domain_hint,
                     previous_summary=prev_summary,
                     forthcoming_summary=forth_summary,
+                    max_tokens=max_prompt_tokens,
                 )
                 node = llm_client.generate_digest_node(sys_p, user_p)
                 node.block_id = target_id
                 node.level = curr_level
                 node.source_anchors = child_ids
+
+                eff_commit = batch_commit
+                eff_time = batch_time
 
                 db.save_digest_node(
                     current_snap_id,
@@ -275,8 +322,8 @@ def run_pipeline_with_incremental_cache(
                     content_hash=p_hash,
                     line_start=b_line_start,
                     line_end=b_line_end,
-                    last_commit=provenance["git_commit_hash"],
-                    last_time=provenance["git_commit_time"],
+                    last_commit=eff_commit,
+                    last_time=eff_time,
                     is_root=is_next_root,
                 )
                 higher_misses += 1
@@ -288,11 +335,16 @@ def run_pipeline_with_incremental_cache(
                 "line_start": b_line_start,
                 "line_end": b_line_end,
                 "summary_intent": node.summary_intent,
+                "last_modified_commit": eff_commit,
+                "last_modified_time": eff_time,
                 "node": node,
             })
 
         current_level_items = next_level_items
         curr_level += 1
+
+    if force:
+        db.prune_stale_nodes(current_snap_id, valid_block_ids)
 
     root_node_info = db.get_root_summary(current_snap_id)
     root_summary = root_node_info["summary_intent"] if root_node_info else ""

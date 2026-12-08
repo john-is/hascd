@@ -1,3 +1,5 @@
+# Copyright 2026 john-is <upmanis@hotmail.com>
+# SPDX-License-Identifier: Apache-2.0
 """Git provenance extractor and SQLite + FTS5 persistence engine for HASCD."""
 
 from __future__ import annotations
@@ -6,6 +8,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -27,6 +30,22 @@ class DigestNode(BaseModel):
     summary_intent: str = Field(description="Strict 1-2 sentence synthesis: code mechanics at L1, workflow at L2, business logic at L3+")
 
 
+def _epoch_and_tz_to_iso(epoch_str: str, tz_str: str) -> str:
+    """Convert git porcelain committer-time (epoch) and committer-tz (+HHMM) to ISO-8601."""
+    try:
+        epoch = int(epoch_str)
+        m = re.match(r"^([+-])(\d{2})(\d{2})$", tz_str.strip())
+        if m:
+            sign = 1 if m.group(1) == "+" else -1
+            offset = datetime.timedelta(hours=int(m.group(2)), minutes=int(m.group(3))) * sign
+            tz = datetime.timezone(offset)
+        else:
+            tz = datetime.timezone.utc
+        return datetime.datetime.fromtimestamp(epoch, tz=tz).isoformat()
+    except Exception:
+        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
 def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None) -> dict[str, Any]:
     """Extract Git commit provenance, dirty state, and file SHA-256."""
     p = Path(file_path)
@@ -42,7 +61,6 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
     file_name = p.name
 
     try:
-        # Check last commit of file
         r_log = subprocess.run(
             ["git", "log", "-n", "1", "--format=%H|%cI", "--", file_name],
             cwd=file_dir,
@@ -55,7 +73,6 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
             if len(parts) == 2:
                 commit_hash, commit_time = parts[0], parts[1]
 
-        # Check dirty state
         r_status = subprocess.run(
             ["git", "status", "--porcelain", "--", file_name],
             cwd=file_dir,
@@ -69,7 +86,6 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         last_modified_commit = commit_hash
         last_modified_time = commit_time
 
-        # Line-range provenance if tracked and line_range provided
         if line_range and commit_hash != "UNTRACKED":
             start_l, end_l = line_range
             r_line = subprocess.run(
@@ -80,12 +96,11 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
                 timeout=5,
             )
             if r_line.returncode == 0 and r_line.stdout.strip():
-                line_parts = r_line.stdout.strip().split("|")
+                line_parts = r_line.stdout.strip().splitlines()[0].split("|")
                 if len(line_parts) == 2:
                     last_modified_commit, last_modified_time = line_parts[0], line_parts[1]
 
     except Exception:
-        # Fallback for non-git environments or timeouts
         last_modified_commit = commit_hash
         last_modified_time = commit_time
 
@@ -97,6 +112,101 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         "last_modified_commit": last_modified_commit,
         "last_modified_time": last_modified_time,
     }
+
+
+def get_line_blame_map(
+    file_path: str,
+    fallback_commit: str = "UNTRACKED",
+    fallback_time: str = "",
+) -> dict[int, tuple[str, str, tuple[int, int]]]:
+    """Run single-pass `git blame --line-porcelain` to map 1-based line -> (commit_sha, commit_iso, recency_key).
+
+    Uses reverse topological commit rank from `git rev-list HEAD` combined with committer epoch so
+    commits created within the same 1-second Unix timestamp still order deterministically (child > parent).
+    Uncommitted working-tree lines ('0000...0000') fall back to (fallback_commit, fallback_time).
+    """
+    p = Path(file_path)
+    if not p.is_file() or fallback_commit == "UNTRACKED":
+        return {}
+
+    file_dir = str(p.parent.resolve())
+    file_name = p.name
+
+    try:
+        r_blame = subprocess.run(
+            ["git", "blame", "--line-porcelain", "--", file_name],
+            cwd=file_dir,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if r_blame.returncode != 0 or not r_blame.stdout:
+            return {}
+
+        # Obtain deterministic commit ancestry order (HEAD first -> highest rank)
+        commit_rank: dict[str, int] = {}
+        r_rev = subprocess.run(
+            ["git", "log", "--format=%H", "--", file_name],
+            cwd=file_dir,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r_rev.returncode == 0 and r_rev.stdout:
+            shas = [ln.strip() for ln in r_rev.stdout.splitlines() if ln.strip()]
+            total = len(shas)
+            for idx, s_hash in enumerate(shas):
+                commit_rank[s_hash] = total - idx
+    except Exception:
+        return {}
+
+    raw_entries: list[tuple[int, str, int, str]] = []
+    curr_sha = ""
+    curr_final_line = 0
+    curr_epoch = 0
+    curr_tz = "+0000"
+
+    header_re = re.compile(r"^([0-9a-f]{40})\s+\d+\s+(\d+)(?:\s+\d+)?$")
+
+    for line in r_blame.stdout.splitlines():
+        m = header_re.match(line)
+        if m:
+            curr_sha = m.group(1)
+            curr_final_line = int(m.group(2))
+            curr_epoch = 0
+            curr_tz = "+0000"
+        elif line.startswith("committer-time "):
+            try:
+                curr_epoch = int(line[len("committer-time ") :].strip())
+            except ValueError:
+                curr_epoch = 0
+        elif line.startswith("committer-tz "):
+            curr_tz = line[len("committer-tz ") :].strip()
+        elif line.startswith("\t"):
+            if curr_final_line > 0:
+                raw_entries.append((curr_final_line, curr_sha, curr_epoch, curr_tz))
+            curr_final_line = 0
+
+    zero_sha = "0" * 40
+    top_rank = len(commit_rank) + 1
+    result: dict[int, tuple[str, str, tuple[int, int]]] = {}
+    for ln, sha, epoch, tz in raw_entries:
+        if sha == zero_sha:
+            result[ln] = (fallback_commit, fallback_time, (top_rank, epoch))
+        else:
+            iso = _epoch_and_tz_to_iso(str(epoch), tz) if epoch > 0 else fallback_time
+            recency_key = (commit_rank.get(sha, 0), epoch)
+            result[ln] = (sha, iso, recency_key)
+
+    return result
+
+
+def sanitize_fts_query(raw_query: str) -> str:
+    """Sanitize arbitrary user query strings (paths, hyphens, PHP superglobals, operators) into safe FTS5 terms."""
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw_query or "")
+    if not tokens:
+        return ""
+    return " ".join(f'"{tok}"' for tok in tokens)
 
 
 INIT_DDL = """
@@ -177,13 +287,29 @@ CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_ad AFTER DELETE ON digest_nodes BE
     INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
     VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
 END;
-"""
+
+CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
+    VALUES ('delete', old.old_rowid_placeholder_replaced_below, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
+END;
+""".replace(
+    """CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
+    VALUES ('delete', old.old_rowid_placeholder_replaced_below, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
+END;""",
+    """CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
+    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
+    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
+    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json);
+END;""",
+)
 
 
 class DigestDatabase:
     """SQLite + FTS5 persistence engine managing file snapshots, digest nodes, and lineage."""
 
-    def __init__(self, db_path: str = "./code_digests.sqlite") -> None:
+    def __init__(self, db_path: str = ".generated/hascd/code_digests.sqlite") -> None:
         self.db_path = db_path
         os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
         self.conn = sqlite3.connect(db_path)
@@ -219,8 +345,7 @@ class DigestDatabase:
             ).fetchone()
 
             if row:
-                snap_id = row["snapshot_id"]
-                # Check if digestion previously finished (has a root node)
+                snap_id = int(row["snapshot_id"])
                 has_root = self.conn.execute(
                     "SELECT 1 FROM digest_nodes WHERE snapshot_id = ? AND is_root = 1",
                     (snap_id,),
@@ -245,7 +370,7 @@ class DigestDatabase:
                     now_iso,
                 ),
             )
-            return cur.lastrowid, False
+            return int(cur.lastrowid), False
 
     def get_latest_previous_snapshot(self, file_path: str, exclude_snapshot_id: int) -> int | None:
         """Return the most recent completed snapshot_id for file_path to power incremental sync."""
@@ -258,11 +383,74 @@ class DigestDatabase:
             """,
             (file_path, exclude_snapshot_id),
         ).fetchone()
-        return row["snapshot_id"] if row else None
+        return int(row["snapshot_id"]) if row else None
+
+    def resolve_snapshot_for_file(self, file_path: str) -> dict[str, Any] | None:
+        """Resolve the most recent snapshot row matching file_path (exact, normalized, or suffix match)."""
+        candidates = [file_path, str(Path(file_path))]
+        if os.path.exists(file_path):
+            candidates.append(str(Path(file_path).resolve()))
+            candidates.append(os.path.relpath(file_path))
+
+        seen: set[str] = set()
+        for cand in candidates:
+            if cand in seen:
+                continue
+            seen.add(cand)
+            row = self.conn.execute(
+                """
+                SELECT * FROM file_snapshots
+                WHERE file_path = ?
+                ORDER BY snapshot_id DESC LIMIT 1
+                """,
+                (cand,),
+            ).fetchone()
+            if row:
+                return dict(row)
+
+        # Basename / suffix fallback when unambiguous or latest
+        base = os.path.basename(file_path)
+        row = self.conn.execute(
+            """
+            SELECT * FROM file_snapshots
+            WHERE file_path LIKE ?
+            ORDER BY snapshot_id DESC LIMIT 1
+            """,
+            (f"%{base}",),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_latest_snapshots(self) -> list[dict[str, Any]]:
+        """List the most recent snapshot per file_path along with node counts and max hierarchy level."""
+        rows = self.conn.execute(
+            """
+            SELECT s.*,
+                   COUNT(d.node_uid) AS node_count,
+                   COALESCE(MAX(d.level), 0) AS max_level,
+                   MAX(CASE WHEN d.is_root = 1 THEN d.summary_intent ELSE NULL END) AS root_summary
+            FROM file_snapshots s
+            LEFT JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
+            WHERE s.snapshot_id IN (
+                SELECT MAX(snapshot_id) FROM file_snapshots GROUP BY file_path
+            )
+            GROUP BY s.snapshot_id
+            ORDER BY s.file_path ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_max_level(self, snapshot_id: int) -> int:
+        """Return MAX(level) for snapshot_id (defaults to 1 if empty)."""
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(level), 1) AS max_lvl FROM digest_nodes WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone()
+        return int(row["max_lvl"]) if row else 1
 
     def save_file_symbols(self, snapshot_id: int, symbols: list[dict[str, Any]]) -> None:
-        """Persist extracted file symbols."""
+        """Idempotently replace extracted file symbols for snapshot_id."""
         with self.conn:
+            self.conn.execute("DELETE FROM file_symbols WHERE snapshot_id = ?", (snapshot_id,))
             for s in symbols:
                 self.conn.execute(
                     """
@@ -278,6 +466,28 @@ class DigestDatabase:
                     ),
                 )
 
+    def get_file_symbols(self, snapshot_id: int, symbol_type: str | None = None) -> list[dict[str, Any]]:
+        """Retrieve stored file symbols for snapshot_id, optionally filtered by symbol_type."""
+        if symbol_type:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM file_symbols
+                WHERE snapshot_id = ? AND symbol_type = ?
+                ORDER BY line_start ASC, symbol_id ASC
+                """,
+                (snapshot_id, symbol_type),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT * FROM file_symbols
+                WHERE snapshot_id = ?
+                ORDER BY line_start ASC, symbol_id ASC
+                """,
+                (snapshot_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def save_digest_node(
         self,
         snapshot_id: int,
@@ -289,9 +499,16 @@ class DigestDatabase:
         last_time: str = "",
         is_root: bool = False,
     ) -> int:
-        """Persist a single DigestNode and its lineage edges."""
+        """Persist or update a DigestNode (keeping FTS5 strictly synchronized) and its lineage edges."""
         with self.conn:
-            cur = self.conn.execute(
+            if is_root:
+                # Ensure only one root flag exists per snapshot upon re-digestion
+                self.conn.execute(
+                    "UPDATE digest_nodes SET is_root = 0 WHERE snapshot_id = ? AND block_id != ? AND is_root = 1",
+                    (snapshot_id, node.block_id),
+                )
+
+            self.conn.execute(
                 """
                 INSERT INTO digest_nodes (
                     snapshot_id, block_id, level, is_root, line_start, line_end,
@@ -300,11 +517,18 @@ class DigestDatabase:
                     cross_refs_json, summary_intent
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(snapshot_id, block_id) DO UPDATE SET
+                    level = excluded.level,
+                    is_root = excluded.is_root,
                     line_start = excluded.line_start,
                     line_end = excluded.line_end,
+                    last_modified_commit = excluded.last_modified_commit,
+                    last_modified_time = excluded.last_modified_time,
                     content_hash = excluded.content_hash,
-                    summary_intent = excluded.summary_intent,
-                    is_root = excluded.is_root
+                    preconditions_json = excluded.preconditions_json,
+                    inputs_reads_json = excluded.inputs_reads_json,
+                    mutations_effects_json = excluded.mutations_effects_json,
+                    cross_refs_json = excluded.cross_refs_json,
+                    summary_intent = excluded.summary_intent
                 """,
                 (
                     snapshot_id,
@@ -323,9 +547,18 @@ class DigestDatabase:
                     node.summary_intent,
                 ),
             )
-            node_uid = cur.lastrowid
 
-            # Insert lineage for Level 2+ nodes
+            uid_row = self.conn.execute(
+                "SELECT node_uid FROM digest_nodes WHERE snapshot_id = ? AND block_id = ?",
+                (snapshot_id, node.block_id),
+            ).fetchone()
+            node_uid = int(uid_row["node_uid"])
+
+            # Refresh lineage edges for Level 2+ nodes
+            self.conn.execute(
+                "DELETE FROM node_lineage WHERE snapshot_id = ? AND parent_block_id = ?",
+                (snapshot_id, node.block_id),
+            )
             if node.level > 1:
                 for child_id in node.source_anchors:
                     self.conn.execute(
@@ -337,6 +570,35 @@ class DigestDatabase:
                     )
 
             return node_uid
+
+    def prune_stale_nodes(self, snapshot_id: int, valid_block_ids: set[str]) -> None:
+        """Delete any leftover nodes/lineage from a prior --force run that no longer exist in valid_block_ids."""
+        if not valid_block_ids:
+            return
+        placeholders = ",".join("?" for _ in valid_block_ids)
+        params: list[Any] = [snapshot_id, *sorted(valid_block_ids)]
+        with self.conn:
+            self.conn.execute(
+                f"DELETE FROM digest_nodes WHERE snapshot_id = ? AND block_id NOT IN ({placeholders})",
+                params,
+            )
+            self.conn.execute(
+                f"DELETE FROM node_lineage WHERE snapshot_id = ? AND parent_block_id NOT IN ({placeholders})",
+                params,
+            )
+
+    def verify_fts_integrity(self) -> None:
+        """Execute SQLite FTS5 built-in 'integrity-check' command (raises DatabaseError if out of sync)."""
+        with self.conn:
+            self.conn.execute("INSERT INTO digest_nodes_fts(digest_nodes_fts) VALUES('integrity-check')")
+
+    def get_node(self, snapshot_id: int, block_id: str) -> dict[str, Any] | None:
+        """Retrieve a single DigestNode row by (snapshot_id, block_id)."""
+        row = self.conn.execute(
+            "SELECT * FROM digest_nodes WHERE snapshot_id = ? AND block_id = ?",
+            (snapshot_id, block_id),
+        ).fetchone()
+        return dict(row) if row else None
 
     def get_root_summary(self, snapshot_id: int) -> dict[str, Any] | None:
         """Retrieve the Root Node summary for snapshot_id."""
@@ -372,17 +634,62 @@ class DigestDatabase:
         return [dict(r) for r in rows]
 
     def search_fts(self, snapshot_id: int, fts_query: str, limit: int = 5) -> list[dict[str, Any]]:
-        """Search digest nodes using FTS5 full-text search index."""
-        # Clean query for FTS5 syntax safety
-        safe_query = fts_query.replace('"', '""')
+        """Search digest nodes within snapshot_id using sanitized FTS5 full-text search."""
+        safe_query = sanitize_fts_query(fts_query)
+        if not safe_query:
+            return []
         rows = self.conn.execute(
             """
             SELECT d.* FROM digest_nodes d
             JOIN digest_nodes_fts f ON d.node_uid = f.rowid
             WHERE d.snapshot_id = ? AND digest_nodes_fts MATCH ?
+            ORDER BY bm25(digest_nodes_fts), d.level ASC, d.line_start ASC
             LIMIT ?
             """,
             (snapshot_id, safe_query, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def search_global_fts(
+        self,
+        fts_query: str,
+        snapshot_id: int | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Search across a single snapshot_id or across the latest snapshot of every digested file."""
+        safe_query = sanitize_fts_query(fts_query)
+        if not safe_query:
+            return []
+
+        if snapshot_id is not None:
+            rows = self.conn.execute(
+                """
+                SELECT d.*, s.file_path, s.language
+                FROM digest_nodes d
+                JOIN file_snapshots s ON d.snapshot_id = s.snapshot_id
+                JOIN digest_nodes_fts f ON d.node_uid = f.rowid
+                WHERE d.snapshot_id = ? AND digest_nodes_fts MATCH ?
+                ORDER BY bm25(digest_nodes_fts), d.level ASC, d.line_start ASC
+                LIMIT ?
+                """,
+                (snapshot_id, safe_query, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        rows = self.conn.execute(
+            """
+            SELECT d.*, s.file_path, s.language
+            FROM digest_nodes d
+            JOIN file_snapshots s ON d.snapshot_id = s.snapshot_id
+            JOIN digest_nodes_fts f ON d.node_uid = f.rowid
+            WHERE s.snapshot_id IN (
+                SELECT MAX(snapshot_id) FROM file_snapshots GROUP BY file_path
+            )
+            AND digest_nodes_fts MATCH ?
+            ORDER BY bm25(digest_nodes_fts), s.file_path ASC, d.level ASC, d.line_start ASC
+            LIMIT ?
+            """,
+            (safe_query, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 

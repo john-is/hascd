@@ -1,0 +1,76 @@
+name: Regression Suite
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: hascd-regression-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression-matrix:
+    name: Strict Regression (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.12"
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync project and dev dependencies
+        run: uv sync --dev --python ${{ matrix.python-version }}
+
+      - name: Run full strict regression & invariant suite
+        run: uv run --python ${{ matrix.python-version }} pytest -v --strict-markers --tb=short
+
+  package-and-cli-gate:
+    name: Wheel Build & Standalone CLI Smoke Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Build wheel and sdist artifacts
+        run: uv build
+
+      - name: Install wheel as isolated CLI tool & verify subcommands
+        run: |
+          uv tool install --force dist/*.whl
+          hascd --version
+          hascd symbols tests/fixtures/legacy_order_spaghetti.php
+          hascd digest tests/fixtures/legacy_order_spaghetti.php --mock-llm --max-active-tokens 350 --db /tmp/ci_digests.sqlite
+          hascd overview --db /tmp/ci_digests.sqlite
+          hascd overview legacy_order_spaghetti.php --db /tmp/ci_digests.sqlite
+          hascd inspect legacy_order_spaghetti.php L1_B001 --db /tmp/ci_digests.sqlite
+          hascd line legacy_order_spaghetti.php 95 --db /tmp/ci_digests.sqlite
+          hascd search "commit_invoice_ledger.php" --db /tmp/ci_digests.sqlite

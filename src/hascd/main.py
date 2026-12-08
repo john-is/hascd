@@ -1,0 +1,483 @@
+# Copyright 2026 john-is <upmanis@hotmail.com>
+# SPDX-License-Identifier: Apache-2.0
+"""CLI entrypoint, query subcommands, execution reporter, and Markdown hierarchy exporter for HASCD."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from hascd import __version__
+from hascd.digester_loop import (
+    DEFAULT_LLM_MODEL,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_URL,
+    DEFAULT_OPENAI_URL,
+    LLMClient,
+    MockLLMClient,
+    OpenAILLMClient,
+    StaticOnlyLLMClient,
+)
+from hascd.incremental_sync import run_pipeline_with_incremental_cache
+from hascd.language_profiles import PROFILES, get_parser_and_profile, is_supported_file
+from hascd.storage_db import DigestDatabase
+from hascd.symbol_indexer import extract_file_symbols
+
+DEFAULT_DB_PATH = ".generated/hascd/code_digests.sqlite"
+SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".generated", "dist", "build", ".pytest_cache"}
+SUBCOMMANDS = {"digest", "overview", "inspect", "line", "search", "symbols"}
+
+
+def _resolve_default_db() -> str:
+    return os.environ.get("HASCD_DB") or DEFAULT_DB_PATH
+
+
+def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: str) -> None:
+    """Export human-readable Markdown hierarchy report from SQLite."""
+    snap = db.conn.execute("SELECT * FROM file_snapshots WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
+    if not snap:
+        return
+
+    all_nodes = db.get_all_nodes(snapshot_id)
+    root = db.get_root_summary(snapshot_id)
+
+    lines: list[str] = [
+        f"# HASCD Code Digest: `{snap['file_path']}`\n",
+        f"- **Language**: `{snap['language']}`",
+        f"- **File SHA-256**: `{snap['file_sha256']}`",
+        f"- **Git Commit**: `{snap['git_commit_hash']}` (`{snap['git_commit_time']}`)",
+        f"- **Git Dirty**: `{'Yes' if snap['git_is_dirty'] else 'Clean'}`",
+        f"- **Digested At**: `{snap['digested_at']}`\n",
+    ]
+
+    if root:
+        lines.append("## Root Business Objective\n")
+        lines.append(f"> {root['summary_intent']}\n")
+
+    lines.append("## Hierarchical Node Tree\n")
+
+    levels = sorted({n["level"] for n in all_nodes}, reverse=True)
+    for lvl in levels:
+        lines.append(f"### Level {lvl}\n")
+        lvl_nodes = [n for n in all_nodes if n["level"] == lvl]
+        for node in lvl_nodes:
+            is_r = " **(ROOT)**" if node["is_root"] else ""
+            lines.append(f"#### `{node['block_id']}` [Lines {node['line_start']}-{node['line_end']}]{is_r}")
+            lines.append(f"- **Summary**: {node['summary_intent']}")
+
+            preconds = json.loads(node["preconditions_json"])
+            if preconds:
+                lines.append(f"- **Preconditions**: {', '.join(preconds)}")
+
+            reads = json.loads(node["inputs_reads_json"])
+            if reads:
+                lines.append(f"- **Reads / Inputs**: {', '.join(reads)}")
+
+            muts = json.loads(node["mutations_effects_json"])
+            if muts:
+                lines.append(f"- **Mutations / Effects**: {', '.join(muts)}")
+
+            refs = json.loads(node["cross_refs_json"])
+            if refs:
+                lines.append(f"- **Cross-References**: {', '.join(refs)}")
+
+            children = db.get_children(snapshot_id, node["block_id"])
+            if children:
+                child_ids = [c["block_id"] for c in children]
+                lines.append(f"- **Child Blocks**: {', '.join(child_ids)}")
+
+            lines.append("")
+
+    out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _build_llm_client(args: argparse.Namespace) -> LLMClient:
+    if getattr(args, "mock_llm", False):
+        return MockLLMClient()
+    if getattr(args, "static_only", False):
+        return StaticOnlyLLMClient()
+    if getattr(args, "ollama", False):
+        url = args.llm_url or os.environ.get("HASCD_LLM_URL") or DEFAULT_OLLAMA_URL
+        model = args.llm_model or os.environ.get("HASCD_LLM_MODEL") or DEFAULT_OLLAMA_MODEL
+        return OpenAILLMClient(base_url=url, model_name=model)
+    url = args.llm_url or os.environ.get("HASCD_LLM_URL") or DEFAULT_OPENAI_URL
+    model = args.llm_model or os.environ.get("HASCD_LLM_MODEL") or DEFAULT_LLM_MODEL
+    return OpenAILLMClient(base_url=url, model_name=model)
+
+
+def _discover_target_files(target: Path, min_lines: int, override_lang: str | None) -> list[Path]:
+    if target.is_file():
+        return [target]
+    if not target.is_dir():
+        raise FileNotFoundError(f"Target path not found: {target}")
+
+    found: list[Path] = []
+    for root, dirs, files in os.walk(target):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not d.startswith("."))
+        for fname in sorted(files):
+            fpath = Path(root) / fname
+            if not (override_lang or is_supported_file(str(fpath))):
+                continue
+            try:
+                line_cnt = fpath.read_bytes().count(b"\n") + 1
+            except OSError:
+                continue
+            if line_cnt >= min_lines:
+                found.append(fpath)
+    return found
+
+
+def _print_single_digest_report(file_path: str, telemetry: dict[str, Any]) -> None:
+    prov = telemetry["provenance"]
+    print("=" * 70)
+    print(" HASCD Code Digestion Report")
+    print("=" * 70)
+    print(f"File Path        : {file_path}")
+    print(f"Language         : {telemetry['language']}")
+    print(f"File SHA-256     : {prov['file_sha256']}")
+    print(f"Git Commit Hash  : {prov['git_commit_hash']}")
+    print(f"Commit Time      : {prov['git_commit_time']}")
+    print(f"Git Dirty Flag   : {prov['git_is_dirty']}")
+    print("-" * 70)
+    print(f"Level 1 Cache    : {telemetry['l1_hits']} hits, {telemetry['l1_misses']} LLM calls")
+    print(f"Higher Levels    : {telemetry['higher_hits']} hits, {telemetry['higher_misses']} LLM calls")
+    print(f"Max Hierarchy    : Level {telemetry['max_level']}")
+    print("-" * 70)
+    print("Root Intent Summary:")
+    print(f"  {telemetry['root_summary']}")
+    print("=" * 70)
+
+
+def _cmd_digest(args: argparse.Namespace) -> int:
+    target_str = args.path or args.file
+    if not target_str:
+        print("Error: specify a target file or directory path (e.g. `hascd digest <path>`).", file=sys.stderr)
+        return 2
+
+    target_path = Path(target_str)
+    if not target_path.exists():
+        print(f"Error: target path not found: {target_str}", file=sys.stderr)
+        return 1
+
+    eff_min_lines = args.min_lines if args.min_lines is not None else (300 if target_path.is_dir() else 0)
+    files = _discover_target_files(target_path, min_lines=eff_min_lines, override_lang=args.lang)
+    if not files:
+        print(f"No qualifying source files (>= {eff_min_lines} lines) found under: {target_str}")
+        return 0
+
+    db = DigestDatabase(args.db)
+    client = _build_llm_client(args)
+    try:
+        for fpath in files:
+            telemetry = run_pipeline_with_incremental_cache(
+                file_path=str(fpath),
+                db=db,
+                llm_client=client,
+                domain_hint=args.hint,
+                max_active_tokens=args.max_active_tokens,
+                force=args.force,
+                override_lang=args.lang,
+            )
+            _print_single_digest_report(str(fpath), telemetry)
+            if args.export_md and len(files) == 1:
+                export_markdown_report(db, telemetry["snapshot_id"], args.export_md)
+                print(f"Exported Markdown report to: {args.export_md}")
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_overview(args: argparse.Namespace) -> int:
+    if not os.path.isfile(args.db):
+        print(f"No digest database found at '{args.db}'. Run `hascd digest <path>` first.", file=sys.stderr)
+        return 1
+
+    db = DigestDatabase(args.db)
+    try:
+        if not args.file:
+            snaps = db.list_latest_snapshots()
+            if not snaps:
+                print("No digested file snapshots found in database.")
+                return 0
+            print(f"Digested Files ({len(snaps)}):")
+            for s in snaps:
+                summary = (s["root_summary"] or "").strip()
+                print(
+                    f"- {s['file_path']} [{s['language']}] "
+                    f"(Max Level: L{s['max_level']}, Nodes: {s['node_count']}, Commit: {str(s['git_commit_hash'])[:10]})"
+                )
+                if summary:
+                    print(f"    Root: {summary}")
+            return 0
+
+        snap = db.resolve_snapshot_for_file(args.file)
+        if not snap:
+            print(f"No snapshot found for '{args.file}'. Run `hascd digest {args.file}` first.", file=sys.stderr)
+            return 1
+
+        snap_id = int(snap["snapshot_id"])
+        max_lvl = db.get_max_level(snap_id)
+        root = db.get_root_summary(snap_id)
+
+        print(f"File       : {snap['file_path']} [{snap['language']}]")
+        print(f"Snapshot   : #{snap_id} | Commit: {snap['git_commit_hash']} (Dirty: {snap['git_is_dirty']})")
+        print(f"Max Level  : L{max_lvl}")
+        if root:
+            print(f"Root [{root['block_id']} L{root['line_start']}-L{root['line_end']}]: {root['summary_intent']}")
+
+        drill_lvl = max(1, max_lvl - 1)
+        lvl_nodes = db.get_nodes_by_level(snap_id, drill_lvl)
+        print(f"\nLevel {drill_lvl} Breakdown ({len(lvl_nodes)} blocks):")
+        for n in lvl_nodes:
+            print(f"  - {n['block_id']} [L{n['line_start']}-L{n['line_end']}]: {n['summary_intent']}")
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    if not os.path.isfile(args.db):
+        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
+        return 1
+
+    db = DigestDatabase(args.db)
+    try:
+        snap = db.resolve_snapshot_for_file(args.file)
+        if not snap:
+            print(f"No snapshot found for '{args.file}'.", file=sys.stderr)
+            return 1
+
+        snap_id = int(snap["snapshot_id"])
+        node = db.get_node(snap_id, args.block_id)
+        if not node:
+            print(f"Block '{args.block_id}' not found in snapshot #{snap_id} ({snap['file_path']}).", file=sys.stderr)
+            return 1
+
+        is_r = " (ROOT)" if node["is_root"] else ""
+        print(f"Block         : {node['block_id']} (Level {node['level']}){is_r}")
+        print(f"File & Lines  : {snap['file_path']} [L{node['line_start']}-L{node['line_end']}]")
+        print(f"Last Modified : {node['last_modified_commit']} ({node['last_modified_time']})")
+        print(f"Summary       : {node['summary_intent']}")
+
+        for label, col in (
+            ("Preconditions", "preconditions_json"),
+            ("Inputs/Reads ", "inputs_reads_json"),
+            ("Mutations    ", "mutations_effects_json"),
+            ("Cross-Refs   ", "cross_refs_json"),
+        ):
+            items = json.loads(node[col])
+            if items:
+                print(f"{label} : {', '.join(items)}")
+
+        children = db.get_children(snap_id, node["block_id"])
+        if children:
+            print(f"\nDirect Children ({len(children)}):")
+            for c in children:
+                print(f"  - {c['block_id']} [L{c['line_start']}-L{c['line_end']}]: {c['summary_intent']}")
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_line(args: argparse.Namespace) -> int:
+    if not os.path.isfile(args.db):
+        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
+        return 1
+
+    db = DigestDatabase(args.db)
+    try:
+        snap = db.resolve_snapshot_for_file(args.file)
+        if not snap:
+            print(f"No snapshot found for '{args.file}'.", file=sys.stderr)
+            return 1
+
+        snap_id = int(snap["snapshot_id"])
+        chain = db.find_nodes_by_line(snap_id, args.line_number)
+        if not chain:
+            print(f"No digested blocks cover line {args.line_number} in '{snap['file_path']}'.", file=sys.stderr)
+            return 1
+
+        print(f"Semantic Lineage for {snap['file_path']}:{args.line_number}:")
+        for n in chain:
+            root_tag = " [ROOT]" if n["is_root"] else ""
+            commit_short = str(n["last_modified_commit"] or "")[:10]
+            print(
+                f"  [Level {n['level']}]{root_tag} {n['block_id']} (L{n['line_start']}-L{n['line_end']}, commit {commit_short}): "
+                f"{n['summary_intent']}"
+            )
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    if not os.path.isfile(args.db):
+        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
+        return 1
+
+    db = DigestDatabase(args.db)
+    try:
+        snap_id: int | None = None
+        if args.file:
+            snap = db.resolve_snapshot_for_file(args.file)
+            if not snap:
+                print(f"No snapshot found for '{args.file}'.", file=sys.stderr)
+                return 1
+            snap_id = int(snap["snapshot_id"])
+
+        hits = db.search_global_fts(args.query, snapshot_id=snap_id, limit=args.limit)
+        if not hits:
+            print(f"No matches found for query: {args.query!r}")
+            return 0
+
+        print(f"FTS5 Matches ({len(hits)}):")
+        for h in hits:
+            print(
+                f"- {h['file_path']} :: {h['block_id']} (L{h['level']}, Lines {h['line_start']}-{h['line_end']}): "
+                f"{h['summary_intent']}"
+            )
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_symbols(args: argparse.Namespace) -> int:
+    syms: list[dict[str, Any]] = []
+    source_label = args.file
+
+    # Prefer DB if snapshot exists and no explicit --lang override was requested
+    if os.path.isfile(args.db) and not args.lang:
+        db = DigestDatabase(args.db)
+        try:
+            snap = db.resolve_snapshot_for_file(args.file)
+            if snap:
+                source_label = snap["file_path"]
+                syms = db.get_file_symbols(int(snap["snapshot_id"]), symbol_type=args.type)
+        finally:
+            db.close()
+
+    # On-the-fly zero-LLM static CST extraction if not yet in DB
+    if not syms:
+        p = Path(args.file)
+        if not p.is_file():
+            print(f"Target file not found: {args.file}", file=sys.stderr)
+            return 1
+        raw_bytes = p.read_bytes()
+        parser, profile = get_parser_and_profile(str(p), override_lang=args.lang)
+        tree = parser.parse(raw_bytes)
+        syms = extract_file_symbols(raw_bytes, tree.root_node, profile)
+        if args.type:
+            syms = [s for s in syms if s["symbol_type"] == args.type]
+
+    print(f"Static Symbols for {source_label} ({len(syms)}):")
+    for s in syms:
+        print(f"  [{s['symbol_type']}] L{s.get('line_start')}-L{s.get('line_end')}: {s['symbol_name']}")
+    return 0
+
+
+def _add_digest_arguments(p: argparse.ArgumentParser, legacy_mode: bool = False) -> None:
+    lang_choices = sorted(PROFILES.keys())
+    if not legacy_mode:
+        p.add_argument("path", nargs="?", help="Target source file or directory to digest")
+    p.add_argument("--file", required=legacy_mode, help="Path to target source file to digest")
+    p.add_argument("--lang", choices=lang_choices, help="Override language profile")
+    p.add_argument("--db", default=_resolve_default_db(), help=f"Path to SQLite database (default: {DEFAULT_DB_PATH})")
+    p.add_argument("--hint", default="", help="Optional 1-2 sentence domain compass hint")
+    p.add_argument("--max-active-tokens", type=int, default=900, help="Maximum tokens per active CST slice")
+    p.add_argument("--min-lines", type=int, default=None, help="Minimum file line count when digesting a directory (default: 300)")
+    p.add_argument("--ollama", action="store_true", help=f"Use local Ollama endpoint ({DEFAULT_OLLAMA_URL})")
+    p.add_argument("--llm-url", default=None, help="OpenAI-compatible chat completions URL")
+    p.add_argument("--llm-model", default=None, help="LLM model name")
+    p.add_argument("--mock-llm", action="store_true", help="Use deterministic MockLLMClient for offline testing")
+    p.add_argument("--static-only", action="store_true", help="Build static CST + symbol digest tree offline without calling an LLM")
+    p.add_argument("--force", action="store_true", help="Bypass incremental cache and force full re-digestion")
+    p.add_argument("--export-md", help="Optional path to output Markdown hierarchy report")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="hascd",
+        description="Hierarchical AST-Spine Code Digester (HASCD)",
+    )
+    parser.add_argument("--version", action="version", version=f"hascd {__version__}")
+    subparsers = parser.add_subparsers(dest="subcommand")
+
+    # 1. digest
+    p_digest = subparsers.add_parser("digest", help="Digest a monolithic file or directory into SQLite + FTS5")
+    _add_digest_arguments(p_digest, legacy_mode=False)
+
+    # 2. overview
+    p_overview = subparsers.add_parser("overview", help="Show digested repository index or top-level summary of a file")
+    p_overview.add_argument("file", nargs="?", help="Optional file path to summarize")
+    p_overview.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+
+    # 3. inspect
+    p_inspect = subparsers.add_parser("inspect", help="Drill down into a specific block ID and its direct children")
+    p_inspect.add_argument("file", help="Target file path")
+    p_inspect.add_argument("block_id", help="Block ID (e.g. L3_B001, L2_B002, L1_B005)")
+    p_inspect.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+
+    # 4. line
+    p_line = subparsers.add_parser("line", help="Trace bottom-up L1 -> Root business intent and Git provenance for a line")
+    p_line.add_argument("file", help="Target file path")
+    p_line.add_argument("line_number", type=int, help="1-based source line number")
+    p_line.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+
+    # 5. search
+    p_search = subparsers.add_parser("search", help="Search digested intents, state reads, mutations, and cross-refs via FTS5")
+    p_search.add_argument("query", help="Search query terms, state variables, or endpoint paths")
+    p_search.add_argument("--file", default=None, help="Optional file filter")
+    p_search.add_argument("--limit", type=int, default=8, help="Maximum hits to return (default: 8)")
+    p_search.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+
+    # 6. symbols
+    p_symbols = subparsers.add_parser("symbols", help="Extract or query static symbols and cross-language JS/AJAX bridges")
+    p_symbols.add_argument("file", help="Target file path")
+    p_symbols.add_argument("--type", choices=["function", "class", "state_access", "js_bridge"], default=None, help="Filter by symbol type")
+    p_symbols.add_argument("--lang", choices=sorted(PROFILES.keys()), default=None, help="Override language profile")
+    p_symbols.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint supporting both subcommands and legacy flat `--file` invocations."""
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+
+    # Backwards-compatibility shim for legacy flat CLI invocations: `hascd --file foo.php ...`
+    if raw_args and raw_args[0] not in SUBCOMMANDS and raw_args[0] not in ("-h", "--help", "--version"):
+        if "--file" in raw_args:
+            legacy_parser = argparse.ArgumentParser(prog="hascd", description="Hierarchical AST-Spine Code Digester (HASCD)")
+            _add_digest_arguments(legacy_parser, legacy_mode=True)
+            l_args = legacy_parser.parse_args(raw_args)
+            l_args.path = None
+            return _cmd_digest(l_args)
+
+    parser = build_arg_parser()
+    args = parser.parse_args(raw_args)
+
+    if args.subcommand == "digest":
+        return _cmd_digest(args)
+    if args.subcommand == "overview":
+        return _cmd_overview(args)
+    if args.subcommand == "inspect":
+        return _cmd_inspect(args)
+    if args.subcommand == "line":
+        return _cmd_line(args)
+    if args.subcommand == "search":
+        return _cmd_search(args)
+    if args.subcommand == "symbols":
+        return _cmd_symbols(args)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

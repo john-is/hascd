@@ -6,3 +6,8 @@ __pycache__/
 *.sqlite-wal
 *.sqlite-shm
 .pytest_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+.generated/

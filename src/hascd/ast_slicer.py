@@ -1,0 +1,676 @@
+# Copyright 2026 john-is <upmanis@hotmail.com>
+# SPDX-License-Identifier: Apache-2.0
+"""Pass 1 CST boundary slicer and AST Spine renderer for HASCD."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import tree_sitter
+import tree_sitter_javascript
+
+from hascd.language_profiles import LanguageProfile, PROFILES
+
+if TYPE_CHECKING:
+    from tree_sitter import Node
+
+
+@dataclass
+class SlicePacket:
+    """Internal slice packet produced deterministically before any LLM calls."""
+
+    block_id: str                 # e.g., "L1_B014"
+    language: str                 # "php", "javascript", "typescript", "tsx", "python", "c", "cpp"
+    line_start: int               # 1-based inclusive start line in source file
+    line_end: int                 # 1-based inclusive end line in source file
+    raw_code: str                 # Raw source text of the active slice
+    spine_header: str             # Rendered ancestor conditions + folded sibling markers
+    forthcoming_peek: str         # First 12 lines of the next slice (B_{i+1})
+    referenced_symbols: list[str] # Matched file symbols used inside this slice
+    content_hash: str             # SHA-256 of (line-stripped spine_header + normalized raw_code)
+    last_modified_commit: str     # Git commit SHA that last touched [line_start..line_end]
+    last_modified_time: str       # ISO-8601 timestamp of last_modified_commit
+
+
+_SCRIPT_BLOCK_BYTES_RE = re.compile(rb"(<script\b[^>]*>)([\s\S]*?)(</script>)", re.IGNORECASE)
+_PHP_TAG_SPAN_BYTES_RE = re.compile(rb"<\?(?:php|=)?[\s\S]*?\?>", re.IGNORECASE)
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate token count using fast heuristic max(1, len(text) // 4)."""
+    return max(1, len(text) // 4)
+
+
+def compute_l1_hash(spine_header: str, raw_code: str) -> str:
+    """Compute line-drift immune SHA-256 content hash by stripping line tags from spine header."""
+    cleaned = re.sub(r"\[L\d+(?:-L\d+)?\]", "", spine_header)
+    cleaned = re.sub(r"Lines \d+-\d+", "Lines X-Y", cleaned)
+    cleaned = re.sub(r"L1_B\d+(?:\.\.L1_B\d+)?", "L1_BXXX", cleaned)
+    cleaned_lines = [line.rstrip() for line in cleaned.splitlines() if line.strip()]
+    cleaned_spine = "\n".join(cleaned_lines)
+    raw_normalized = raw_code.strip()
+    return hashlib.sha256((cleaned_spine + "\n" + raw_normalized).encode("utf-8")).hexdigest()
+
+
+def _mask_php_preserving_bytes_and_lines(raw_bytes: bytes) -> bytes:
+    """Mask inline <?php ... ?> spans with spaces while preserving exact byte length and newlines."""
+    def _repl(m: re.Match[bytes]) -> bytes:
+        return re.sub(rb"[^\n]", b" ", m.group(0))
+
+    return _PHP_TAG_SPAN_BYTES_RE.sub(_repl, raw_bytes)
+
+
+def _make_slice_dict(
+    source_bytes: bytes,
+    nodes: list[Node],
+    start_byte: int,
+    end_byte: int,
+    sub_context: tuple[list[Node], int, LanguageProfile] | None = None,
+) -> dict[str, Any]:
+    """Construct a slice dictionary with exact 1-based line numbers derived from UTF-8 byte offsets."""
+    raw = source_bytes[start_byte:end_byte].decode("utf-8", errors="replace")
+    line_start = source_bytes[:start_byte].count(b"\n") + 1
+    line_end = source_bytes[:end_byte].count(b"\n") + 1
+    if end_byte > start_byte and source_bytes[end_byte - 1 : end_byte] == b"\n":
+        line_end = max(line_start, line_end - 1)
+    d: dict[str, Any] = {
+        "ast_nodes": list(nodes),
+        "start_byte": start_byte,
+        "end_byte": end_byte,
+        "line_start": line_start,
+        "line_end": line_end,
+        "raw_code": raw,
+    }
+    if sub_context is not None:
+        d["sub_context"] = sub_context
+    return d
+
+
+def _collect_raw_slices(
+    root_node: Node,
+    source_bytes: bytes,
+    profile: LanguageProfile,
+    max_tokens: int,
+) -> list[dict[str, Any]]:
+    """Collect raw uncoalesced CST slices without mutating block IDs."""
+    slices: list[dict[str, Any]] = []
+
+    def split_php_html_and_scripts(
+        span_nodes: list[Node],
+        span_start: int,
+        span_end: int,
+    ) -> bool:
+        """Split a PHP HTML/template byte span containing <script>...</script> blocks."""
+        # Strip leading '?>' and trailing '<?php' / '<?' delimiters from text_interpolation spans
+        raw_span = source_bytes[span_start:span_end]
+        lead_m = re.match(rb"^\s*\?>", raw_span)
+        if lead_m:
+            span_start += lead_m.end()
+        raw_span = source_bytes[span_start:span_end]
+        trail_m = re.search(rb"<\?(?:php|=)?\s*$", raw_span, re.IGNORECASE)
+        if trail_m:
+            span_end = span_start + trail_m.start()
+
+        if span_end <= span_start:
+            return False
+
+        span_bytes = source_bytes[span_start:span_end]
+        matches = list(_SCRIPT_BLOCK_BYTES_RE.finditer(span_bytes))
+        if not matches:
+            return False
+
+        js_lang = tree_sitter.Language(tree_sitter_javascript.language())
+        js_parser = tree_sitter.Parser(js_lang)
+        js_profile = PROFILES["javascript"]
+        outer_anchor = span_nodes[0]
+
+        cursor = 0
+        for m in matches:
+            # 1. Preserve any non-whitespace HTML before this <script> tag
+            if m.start() > cursor:
+                html_before = span_bytes[cursor : m.start()]
+                if html_before.strip():
+                    slices.append(
+                        _make_slice_dict(
+                            source_bytes,
+                            [outer_anchor],
+                            span_start + cursor,
+                            span_start + m.start(),
+                        )
+                    )
+
+            # 2. Sub-slice the <script>...</script> body using masked UTF-8 bytes
+            js_rel_start = m.start(2)
+            js_rel_end = m.end(2)
+            js_raw_bytes = span_bytes[js_rel_start:js_rel_end]
+            sanitized_js = _mask_php_preserving_bytes_and_lines(js_raw_bytes)
+
+            if sanitized_js.strip():
+                js_tree = js_parser.parse(sanitized_js)
+                js_raw_slices = _collect_raw_slices(js_tree.root_node, sanitized_js, js_profile, max_tokens=max_tokens)
+                js_raw_slices = [s for s in js_raw_slices if s["raw_code"].strip()]
+                js_raw_slices.sort(key=lambda s: s["start_byte"])
+                js_coalesced = coalesce_slices(js_raw_slices, sanitized_js, max_tokens=max_tokens)
+            else:
+                js_coalesced = []
+
+            if js_coalesced:
+                js_abs_base = span_start + js_rel_start
+                for j_idx, js_sl in enumerate(js_coalesced):
+                    abs_start = js_abs_base + js_sl["start_byte"]
+                    abs_end = js_abs_base + js_sl["end_byte"]
+                    # Attach <script...> open tag to first JS slice and </script> close tag to last JS slice
+                    if j_idx == 0:
+                        open_tag_tokens = estimate_tokens(span_bytes[m.start() : js_rel_start].decode("utf-8", errors="replace"))
+                        if open_tag_tokens <= 40:
+                            abs_start = span_start + m.start()
+                    if j_idx == len(js_coalesced) - 1:
+                        close_tag_tokens = estimate_tokens(span_bytes[js_rel_end : m.end()].decode("utf-8", errors="replace"))
+                        if close_tag_tokens <= 20:
+                            abs_end = span_start + m.end()
+
+                    slices.append(
+                        _make_slice_dict(
+                            source_bytes,
+                            [outer_anchor],
+                            abs_start,
+                            abs_end,
+                            sub_context=(js_sl["ast_nodes"], js_abs_base, js_profile),
+                        )
+                    )
+            else:
+                # Empty or unparseable script block: keep whole <script>...</script> verbatim
+                if span_bytes[m.start() : m.end()].strip():
+                    slices.append(
+                        _make_slice_dict(
+                            source_bytes,
+                            [outer_anchor],
+                            span_start + m.start(),
+                            span_start + m.end(),
+                        )
+                    )
+
+            cursor = m.end()
+
+        # 3. Preserve any trailing non-whitespace HTML after the final </script>
+        if cursor < len(span_bytes):
+            html_after = span_bytes[cursor:]
+            if html_after.strip():
+                slices.append(
+                    _make_slice_dict(
+                        source_bytes,
+                        [outer_anchor],
+                        span_start + cursor,
+                        span_end,
+                    )
+                )
+
+        return True
+
+    def group_php_split_scripts(node_list: list[Node]) -> list[list[Node]]:
+        """Group sibling CST nodes when an inline <?php ... ?> splits a <script>...</script> span."""
+        if profile.name != "php":
+            return [[n] for n in node_list]
+
+        html_node_types = ("text", "inline_html", "text_interpolation")
+        grouped: list[list[Node]] = []
+        i = 0
+        n_len = len(node_list)
+        while i < n_len:
+            node = node_list[i]
+            if node.type in html_node_types:
+                raw_b = source_bytes[node.start_byte : node.end_byte]
+                lower_b = raw_b.lower()
+                # Check if an unclosed <script tag starts in this HTML/interpolation node
+                last_open = lower_b.rfind(b"<script")
+                last_close = lower_b.rfind(b"</script>")
+                if last_open != -1 and last_close < last_open:
+                    span = [node]
+                    j = i + 1
+                    closed = False
+                    while j < n_len:
+                        nxt = node_list[j]
+                        span.append(nxt)
+                        if nxt.type in html_node_types:
+                            nxt_low = source_bytes[nxt.start_byte : nxt.end_byte].lower()
+                            new_open = nxt_low.rfind(b"<script")
+                            new_close = nxt_low.rfind(b"</script>")
+                            if new_close != -1 and new_close > new_open:
+                                closed = True
+                                j += 1
+                                break
+                        j += 1
+                    if closed:
+                        grouped.append(span)
+                        i = j
+                        continue
+            grouped.append([node])
+            i += 1
+        return grouped
+
+    def process_group(node_list: list[Node]) -> None:
+        bucket: list[Node] = []
+        bucket_tokens = 0
+        bucket_start = 0
+
+        for item_nodes in group_php_split_scripts(node_list):
+            if len(item_nodes) == 1 and item_nodes[0].type in ("php_tag", "comment"):
+                continue
+
+            span_start = item_nodes[0].start_byte
+            span_end = item_nodes[-1].end_byte
+            span_text = source_bytes[span_start:span_end].decode("utf-8", errors="replace")
+            tokens = estimate_tokens(span_text)
+
+            if tokens > max_tokens:
+                if bucket:
+                    slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
+                    bucket = []
+                    bucket_tokens = 0
+
+                if len(item_nodes) > 1:
+                    # Multi-node PHP+HTML <script> span exceeding max_tokens
+                    if not split_php_html_and_scripts(item_nodes, span_start, span_end):
+                        for sub_n in item_nodes:
+                            if sub_n.type not in ("php_tag", "comment"):
+                                descend_node(sub_n)
+                else:
+                    descend_node(item_nodes[0])
+            else:
+                if bucket and (bucket_tokens + tokens > max_tokens):
+                    slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
+                    bucket = list(item_nodes)
+                    bucket_tokens = tokens
+                    bucket_start = span_start
+                else:
+                    if not bucket:
+                        bucket_start = span_start
+                    bucket.extend(item_nodes)
+                    bucket_tokens += tokens
+
+        if bucket:
+            slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
+
+    def descend_node(node: Node) -> None:
+        raw_b = source_bytes[node.start_byte : node.end_byte]
+
+        if profile.name == "php" and node.type in ("text", "inline_html", "text_interpolation") and b"<script" in raw_b.lower():
+            if split_php_html_and_scripts([node], node.start_byte, node.end_byte):
+                return
+
+        if node.children:
+            process_group(list(node.children))
+        else:
+            slices.append(_make_slice_dict(source_bytes, [node], node.start_byte, node.end_byte))
+
+    if root_node.children:
+        process_group(list(root_node.children))
+    else:
+        slices.append(_make_slice_dict(source_bytes, [root_node], root_node.start_byte, root_node.end_byte))
+
+    return slices
+
+
+def slice_cst(
+    root_node: Node,
+    source_bytes: bytes,
+    profile: LanguageProfile,
+    max_tokens: int = 900,
+) -> list[dict[str, Any]]:
+    """Slice the CST along statement/block boundaries into buckets of <= max_tokens."""
+    raw_slices = _collect_raw_slices(root_node, source_bytes, profile, max_tokens=max_tokens)
+
+    cleaned_slices = [s for s in raw_slices if s["raw_code"].strip()]
+    cleaned_slices.sort(key=lambda s: s["start_byte"])
+
+    coalesced_slices = coalesce_slices(cleaned_slices, source_bytes, max_tokens=max_tokens)
+
+    for idx, s in enumerate(coalesced_slices, start=1):
+        s["block_id"] = f"L1_B{idx:03d}"
+
+    return coalesced_slices
+
+
+def coalesce_slices(
+    slices: list[dict[str, Any]],
+    source_bytes: bytes,
+    max_tokens: int,
+) -> list[dict[str, Any]]:
+    """Coalesce micro-slices (isolated syntax delimiters and detached branch headers) into adjacent blocks."""
+    if not slices:
+        return []
+
+    closing_delims = {"}", "};", ");", "})", "]);", "</script>", "?>"}
+
+    # Pass 1: Merge isolated closing delimiters backward into previous slice
+    merged: list[dict[str, Any]] = []
+    for s in slices:
+        txt = s["raw_code"].strip()
+        if txt in closing_delims and merged:
+            prev = merged[-1]
+            prev["end_byte"] = s["end_byte"]
+            prev["line_end"] = s["line_end"]
+            prev["raw_code"] = source_bytes[prev["start_byte"] : prev["end_byte"]].decode("utf-8", errors="replace")
+            prev["ast_nodes"].extend(s["ast_nodes"])
+        else:
+            merged.append(s)
+
+    # Pass 2: Merge micro-headers or tiny fragments (tokens < 30) forward into next slice if within token budget
+    final_slices: list[dict[str, Any]] = []
+    i = 0
+    while i < len(merged):
+        curr = merged[i]
+        curr_tokens = estimate_tokens(curr["raw_code"])
+        txt = curr["raw_code"].strip()
+
+        is_micro_header = (
+            curr_tokens < 30
+            and len(txt.splitlines()) <= 2
+            and (
+                txt.startswith(("if", "elif", "else", "def ", "async def ", "class ", "@", "try", "except", "finally", "function "))
+                or txt.startswith("{")
+                or txt == "{"
+                or len(txt.splitlines()) <= 2
+            )
+        )
+
+        if is_micro_header and i + 1 < len(merged):
+            nxt = merged[i + 1]
+            nxt_tokens = estimate_tokens(nxt["raw_code"])
+            if curr_tokens + nxt_tokens <= max_tokens * 1.35:
+                nxt["start_byte"] = curr["start_byte"]
+                nxt["line_start"] = curr["line_start"]
+                nxt["raw_code"] = source_bytes[nxt["start_byte"] : nxt["end_byte"]].decode("utf-8", errors="replace")
+                nxt["ast_nodes"] = curr["ast_nodes"] + nxt["ast_nodes"]
+                if "sub_context" not in nxt and "sub_context" in curr:
+                    nxt["sub_context"] = curr["sub_context"]
+                i += 1
+                continue
+
+        final_slices.append(curr)
+        i += 1
+
+    # Pass 3: If the very last slice is still a pure delimiter, merge backward
+    if len(final_slices) > 1 and final_slices[-1]["raw_code"].strip() in (closing_delims | {"{"}):
+        tail = final_slices.pop()
+        prev = final_slices[-1]
+        prev["end_byte"] = tail["end_byte"]
+        prev["line_end"] = tail["line_end"]
+        prev["raw_code"] = source_bytes[prev["start_byte"] : prev["end_byte"]].decode("utf-8", errors="replace")
+        prev["ast_nodes"].extend(tail["ast_nodes"])
+
+    return final_slices
+
+
+def _is_suppressed_ancestor(curr: Node, prev_child: Node) -> bool:
+    """Return True if curr's primary branch header was NOT taken or is duplicated by prev_child."""
+    # 1. JS/TS/C/C++ 'else if (...)': else_clause directly wrapping an if_statement.
+    #    Skip else_clause because the nested if_statement either rendered 'else if (...)' (when true)
+    #    or was itself skipped because a later 'else' branch was taken.
+    if curr.type == "else_clause" and prev_child.type == "if_statement":
+        return True
+
+    # 2. Python decorated_definition wrapping function_definition / class_definition:
+    #    Avoid duplicate header when the inner function/class definition is already collected.
+    if curr.type == "decorated_definition" and prev_child.type in ("function_definition", "class_definition"):
+        return True
+
+    # 3. Standard if_statement where traversal came up from an alternative (elseif / elif / else) branch
+    if curr.type == "if_statement":
+        alt = curr.child_by_field_name("alternative")
+        if prev_child == alt or prev_child.type in ("else_if_clause", "else_clause", "elif_clause"):
+            return True
+
+    # 4. C/C++ preprocessor conditional directives (#if / #ifdef / #elif) when #elif or #else branch was taken
+    if curr.type in ("preproc_if", "preproc_ifdef", "preproc_elif"):
+        alt = curr.child_by_field_name("alternative")
+        if prev_child == alt or prev_child.type in ("preproc_elif", "preproc_else"):
+            return True
+
+    # 5. try_statement when traversal came up from an exception handler / finally / else clause
+    if curr.type == "try_statement" and prev_child.type in (
+        "catch_clause",
+        "except_clause",
+        "finally_clause",
+        "else_clause",
+    ):
+        return True
+
+    return False
+
+
+def _collect_ancestors(start_node: Node | None, profile: LanguageProfile) -> list[Node]:
+    """Walk parent pointers upward from start_node, filtering out unsatisfied alternative branches."""
+    if start_node is None:
+        return []
+
+    ancestors: list[Node] = []
+    curr = start_node.parent
+    prev_child = start_node
+    while curr is not None:
+        if curr.type in profile.scope_roots or curr.type in profile.branch_nodes:
+            if not _is_suppressed_ancestor(curr, prev_child):
+                ancestors.append(curr)
+        prev_child = curr
+        curr = curr.parent
+
+    ancestors.reverse()
+    return ancestors
+
+
+def _find_body_node(anc: Node, profile: LanguageProfile) -> Node | None:
+    """Locate the body/consequence block node of a scope or branch node."""
+    for field_name in ("body", "consequence"):
+        cand = anc.child_by_field_name(field_name)
+        if cand is not None and cand.start_byte > anc.start_byte:
+            return cand
+    for child in anc.children:
+        if child.type in profile.container_nodes and child.start_byte > anc.start_byte:
+            return child
+    return None
+
+
+def _format_ancestor_header(
+    anc: Node,
+    base_byte_offset: int,
+    source_bytes: bytes,
+    source_lines: list[str],
+    profile: LanguageProfile,
+) -> tuple[str, int]:
+    """Format an ancestor node into a single clean header line with 1-based [L<row>] tag.
+
+    Returns (formatted_header, 1_based_start_line).
+    """
+    abs_start_byte = base_byte_offset + anc.start_byte
+    start_row = source_bytes[:abs_start_byte].count(b"\n")
+    first_line = source_lines[start_row] if start_row < len(source_lines) else ""
+    indent_len = len(first_line) - len(first_line.lstrip())
+    indent = first_line[:indent_len]
+
+    body_node = _find_body_node(anc, profile)
+    if body_node is not None:
+        abs_body_start = base_byte_offset + body_node.start_byte
+        body_start_row = source_bytes[:abs_body_start].count(b"\n")
+        if body_start_row > start_row:
+            raw_hdr = source_bytes[abs_start_byte:abs_body_start].decode("utf-8", errors="replace")
+            # Collapse multi-line header whitespace while preserving leading indentation
+            collapsed = " ".join(part.strip() for part in raw_hdr.splitlines() if part.strip())
+            next_char = source_bytes[abs_body_start : abs_body_start + 1]
+            if next_char == b"{" and not collapsed.endswith("{"):
+                collapsed = f"{collapsed} {{"
+            if len(collapsed) > 200:
+                collapsed = collapsed[:197] + "..."
+            return f"{indent}{collapsed} [L{start_row + 1}]", start_row + 1
+
+    return f"{first_line.rstrip()} [L{start_row + 1}]", start_row + 1
+
+
+def render_spine_for_slice(
+    target_slice: dict[str, Any],
+    all_slices: list[dict[str, Any]],
+    source_bytes: bytes,
+    profile: LanguageProfile,
+) -> str:
+    """Render the active AST Spine (ancestor scopes + folded sibling markers) and assembled window."""
+    source_text = source_bytes.decode("utf-8", errors="replace")
+    source_lines = source_text.splitlines()
+
+    # 1. Collect primary language ancestors
+    ast_nodes: list[Node] = target_slice.get("ast_nodes", [])
+    first_node = ast_nodes[0] if ast_nodes else None
+    outer_ancestors = _collect_ancestors(first_node, profile)
+
+    rendered_headers: list[str] = []
+    header_lines: list[int] = []
+
+    for anc in outer_ancestors:
+        hdr, l_no = _format_ancestor_header(anc, 0, source_bytes, source_lines, profile)
+        rendered_headers.append(hdr)
+        header_lines.append(l_no)
+
+    # 2. If slice came from an embedded sub-language (e.g., inline <script> JS inside PHP),
+    #    append inner sub-language ancestors mapped to outer file byte & line coordinates.
+    sub_ctx = target_slice.get("sub_context")
+    if sub_ctx is not None:
+        sub_nodes, sub_base_byte, sub_profile = sub_ctx
+        sub_first = sub_nodes[0] if sub_nodes else None
+        for sub_anc in _collect_ancestors(sub_first, sub_profile):
+            hdr, l_no = _format_ancestor_header(sub_anc, sub_base_byte, source_bytes, source_lines, sub_profile)
+            if not header_lines or header_lines[-1] != l_no:
+                rendered_headers.append(hdr)
+                header_lines.append(l_no)
+
+    # 3. Scoped folded sibling markers for preceding slices
+    target_idx = all_slices.index(target_slice) if target_slice in all_slices else 0
+    preceding = all_slices[:target_idx]
+
+    outer_fold_marker = ""
+    inner_fold_marker = ""
+
+    if preceding:
+        innermost_scope_line = header_lines[-1] if header_lines else 0
+        outer_prec = [s for s in preceding if innermost_scope_line > 0 and s["line_end"] < innermost_scope_line]
+        inner_prec = [s for s in preceding if not (innermost_scope_line > 0 and s["line_end"] < innermost_scope_line)]
+
+        if outer_prec:
+            fb, lb = outer_prec[0]["block_id"], outer_prec[-1]["block_id"]
+            fl, ll = outer_prec[0]["line_start"], outer_prec[-1]["line_end"]
+            ref = f"{fb}..{lb}" if fb != lb else fb
+            outer_fold_marker = f"// ... [Lines {fl}-{ll} folded -> See {ref}] ..."
+
+        if inner_prec:
+            fb, lb = inner_prec[0]["block_id"], inner_prec[-1]["block_id"]
+            fl, ll = inner_prec[0]["line_start"], inner_prec[-1]["line_end"]
+            ref = f"{fb}..{lb}" if fb != lb else fb
+            inner_fold_marker = f"// ... [Lines {fl}-{ll} folded -> See {ref}] ..."
+
+    # Assemble spine header
+    spine_body_lines: list[str] = []
+    if outer_fold_marker:
+        spine_body_lines.append(outer_fold_marker)
+    if rendered_headers:
+        spine_body_lines.extend(rendered_headers)
+    if inner_fold_marker:
+        indent = "  " if rendered_headers else ""
+        spine_body_lines.append(f"{indent}{inner_fold_marker}")
+
+    if not spine_body_lines:
+        spine_body_lines.append("// [File Root Scope]")
+
+    rendered_spine = "\n".join(spine_body_lines)
+    spine_header = f"// === AST SPINE (ACTIVE SCOPE PATH) ===\n{rendered_spine}"
+
+    # 4. Forthcoming peek (Next 12 lines from B_{i+1})
+    if target_idx + 1 < len(all_slices):
+        next_code = all_slices[target_idx + 1]["raw_code"]
+        peek_lines = next_code.splitlines()[:12]
+        forthcoming_peek = "\n".join(peek_lines)
+    else:
+        forthcoming_peek = "// [End of file]"
+
+    raw_code = target_slice["raw_code"]
+    block_id = target_slice["block_id"]
+    l_start = target_slice["line_start"]
+    l_end = target_slice["line_end"]
+
+    assembled_window = (
+        f"{spine_header}\n"
+        f"// >>> ACTIVE BLOCK START [{block_id}: L{l_start}-L{l_end}] <<<\n"
+        f"{raw_code}\n"
+        f"// >>> ACTIVE BLOCK END [{block_id}] <<<\n"
+        f"// >>> FORTHCOMING EDGE PEEK (Next 12 lines) <<<\n"
+        f"{forthcoming_peek}"
+    )
+    return assembled_window
+
+
+def create_slice_packets(
+    slices: list[dict[str, Any]],
+    source_bytes: bytes,
+    profile: LanguageProfile,
+    all_symbols: list[dict[str, Any]],
+    git_commit: str = "UNTRACKED",
+    git_time: str = "",
+    line_blame_map: dict[int, tuple[str, str, tuple[int, int]]] | None = None,
+) -> list[SlicePacket]:
+    """Assemble deterministic SlicePacket instances for all slices in Pass 1."""
+    from hascd.symbol_indexer import match_symbols_for_slice
+
+    packets: list[SlicePacket] = []
+    for idx, s in enumerate(slices):
+        spine_window = render_spine_for_slice(s, slices, source_bytes, profile)
+        spine_header = spine_window.split("// >>> ACTIVE BLOCK START")[0].strip()
+
+        if idx + 1 < len(slices):
+            next_code = slices[idx + 1]["raw_code"]
+            forthcoming_peek = "\n".join(next_code.splitlines()[:12])
+        else:
+            forthcoming_peek = "// [End of file]"
+
+        ref_symbols = match_symbols_for_slice(
+            s["raw_code"],
+            all_symbols,
+            slice_line_start=s["line_start"],
+            slice_line_end=s["line_end"],
+        )
+        c_hash = compute_l1_hash(spine_header, s["raw_code"])
+
+        # Resolve slice-level Git provenance from line_blame_map if available
+        slice_commit = git_commit
+        slice_time = git_time
+        if line_blame_map:
+            best_commit = ""
+            best_time = ""
+            best_key = (-1, -1)
+            for ln in range(s["line_start"], s["line_end"] + 1):
+                entry = line_blame_map.get(ln)
+                if entry:
+                    c_sha, c_iso, rec_key = entry
+                    if rec_key > best_key:
+                        best_key = rec_key
+                        best_time = c_iso
+                        best_commit = c_sha
+            if best_commit:
+                slice_commit = best_commit
+                slice_time = best_time
+
+        packets.append(
+            SlicePacket(
+                block_id=s["block_id"],
+                language=profile.name,
+                line_start=s["line_start"],
+                line_end=s["line_end"],
+                raw_code=s["raw_code"],
+                spine_header=spine_header,
+                forthcoming_peek=forthcoming_peek,
+                referenced_symbols=ref_symbols,
+                content_hash=c_hash,
+                last_modified_commit=slice_commit,
+                last_modified_time=slice_time,
+            )
+        )
+
+    return packets
