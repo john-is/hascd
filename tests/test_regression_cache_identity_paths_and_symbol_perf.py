@@ -69,7 +69,9 @@ def test_incremental_cache_only_reuses_same_generator(tmp_path: Path) -> None:
         mock = MockLLMClient()
         mock_run = run_pipeline_with_incremental_cache(str(src), db, mock, max_active_tokens=350)
         assert mock_run["l1_hits"] > 0
-        assert mock_run["l1_misses"] < mock_run["l1_hits"] + mock_run["l1_misses"]
+        # Reused nodes must carry mock summaries, never the static ones digested in between.
+        l1_rows = db.get_nodes_by_level(mock_run["snapshot_id"], 1)
+        assert l1_rows and not any(r["summary_intent"].startswith("[Static") for r in l1_rows)
     finally:
         db.close()
 
@@ -203,7 +205,7 @@ def test_resolve_matches_whole_path_components_only(tmp_path: Path, monkeypatch:
 def test_resolve_treats_sql_like_wildcards_literally(tmp_path: Path) -> None:
     db = DigestDatabase(str(tmp_path / "d.sqlite"))
     try:
-        db.create_or_get_snapshot("src/aXb.php", "sha", "UNTRACKED", "t", 0, "php")
+        db.create_or_get_snapshot("src/aXb.php", "sha", "UNTRACKED", "t", 0, "php", generator_fingerprint="g")
         assert db.resolve_snapshot_for_file("a_b.php") is None
         assert db.resolve_snapshot_for_file("%.php") is None
     finally:
@@ -352,3 +354,219 @@ def test_symbol_matching_scales_to_thousands_of_symbols() -> None:
         assert match_symbols_for_slice(chunk, syms)
     # Previously ~0.1-0.27s per slice (one regex compile per symbol); now a few ms.
     assert time.perf_counter() - started < 3.0
+
+
+# ---------------------------------------------------------------------------
+# Snapshot selection for queries when one file has several snapshots
+# ---------------------------------------------------------------------------
+
+
+class _FailAfterFirstCall(MockLLMClient):
+    cache_identity = "flaky-model"
+
+    def generate_digest_node(self, *args: Any, **kwargs: Any) -> Any:
+        if self.call_count >= 1:
+            raise RuntimeError("LLM server down")
+        return super().generate_digest_node(*args, **kwargs)
+
+
+def _root_of_resolved(db: DigestDatabase, path: str) -> str | None:
+    snap = db.resolve_snapshot_for_file(path)
+    assert snap is not None
+    root = db.get_root_summary(int(snap["snapshot_id"]))
+    return root["summary_intent"] if root else None
+
+
+def test_later_static_only_digest_does_not_hide_llm_digest(tmp_path: Path) -> None:
+    src = tmp_path / "orders.php"
+    shutil.copy(FIXTURE, src)
+    db = DigestDatabase(str(tmp_path / "d.sqlite"))
+    try:
+        mock_run = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=350)
+        run_pipeline_with_incremental_cache(str(src), db, StaticOnlyLLMClient(), max_active_tokens=350)
+
+        assert db.resolve_snapshot_for_file(str(src))["snapshot_id"] == mock_run["snapshot_id"]
+        listed = db.list_latest_snapshots()
+        assert [s["snapshot_id"] for s in listed] == [mock_run["snapshot_id"]]
+        assert not listed[0]["root_summary"].startswith("[Static")
+        hits = db.search_global_fts("Workflow orchestrates")
+        assert hits and {h["snapshot_id"] for h in hits} == {mock_run["snapshot_id"]}
+    finally:
+        db.close()
+
+
+def test_static_digest_of_newer_file_version_wins_over_older_llm_digest(tmp_path: Path) -> None:
+    src = tmp_path / "orders.php"
+    shutil.copy(FIXTURE, src)
+    db = DigestDatabase(str(tmp_path / "d.sqlite"))
+    try:
+        run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=350)
+        src.write_text(FIXTURE.read_text(encoding="utf-8") + "\n<?php echo 'v2';\n", encoding="utf-8")
+        static_v2 = run_pipeline_with_incremental_cache(str(src), db, StaticOnlyLLMClient(), max_active_tokens=350)
+        # Fresher content beats generator preference: the older LLM digest has stale line numbers.
+        assert db.resolve_snapshot_for_file(str(src))["snapshot_id"] == static_v2["snapshot_id"]
+    finally:
+        db.close()
+
+
+def test_failed_digest_does_not_hide_complete_digest(tmp_path: Path) -> None:
+    src = tmp_path / "orders.php"
+    shutil.copy(FIXTURE, src)
+    db = DigestDatabase(str(tmp_path / "d.sqlite"))
+    try:
+        ok = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=350)
+        with pytest.raises(RuntimeError):
+            run_pipeline_with_incremental_cache(str(src), db, _FailAfterFirstCall(), max_active_tokens=350)
+
+        assert db.resolve_snapshot_for_file(str(src))["snapshot_id"] == ok["snapshot_id"]
+        assert _root_of_resolved(db, str(src)) == ok["root_summary"]
+        assert [s["snapshot_id"] for s in db.list_latest_snapshots()] == [ok["snapshot_id"]]
+    finally:
+        db.close()
+
+
+def test_incomplete_only_digest_is_still_shown_and_flagged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(FIXTURE, tmp_path / "orders.php")
+    db = DigestDatabase("d.sqlite")
+    try:
+        with pytest.raises(RuntimeError):
+            run_pipeline_with_incremental_cache("orders.php", db, _FailAfterFirstCall(), max_active_tokens=350)
+        assert db.resolve_snapshot_for_file("orders.php") is not None
+        assert _root_of_resolved(db, "orders.php") is None
+    finally:
+        db.close()
+
+    assert main(["overview", "orders.php", "--db", "d.sqlite"]) == 0
+    assert "incomplete digest" in capsys.readouterr().out
+
+
+def test_snapshot_api_requires_generator_fingerprint(tmp_path: Path) -> None:
+    db = DigestDatabase(str(tmp_path / "d.sqlite"))
+    try:
+        with pytest.raises(TypeError):
+            db.create_or_get_snapshot("a.php", "sha", "c", "t", 0, "php")  # type: ignore[call-arg]
+        with pytest.raises(ValueError):
+            db.create_or_get_snapshot("a.php", "sha", "c", "t", 0, "php", generator_fingerprint="")
+        with pytest.raises(TypeError):
+            db.get_latest_previous_snapshot("a.php", 1)  # type: ignore[call-arg]
+    finally:
+        db.close()
+
+
+def test_prerelease_fingerprint_schema_gains_identity_column(tmp_path: Path) -> None:
+    db_path = tmp_path / "v2.sqlite"
+    db = DigestDatabase(str(db_path))
+    db.create_or_get_snapshot("a.php", "sha", "c", "t", 0, "php", generator_fingerprint="g", generator_identity="mock")
+    db.close()
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("ALTER TABLE file_snapshots DROP COLUMN generator_identity")
+    conn.commit()
+    conn.close()
+
+    db = DigestDatabase(str(db_path))
+    try:
+        snap = db.resolve_snapshot_for_file("a.php")
+        assert snap is not None and snap["generator_identity"] == "" and snap["generator_fingerprint"] == "g"
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Queries follow the file version that is on disk
+# ---------------------------------------------------------------------------
+
+_V1 = "def a():\n    return 1\n"
+_V2 = "\n\n\ndef a():\n    return 1\n\n\ndef b():\n    return 2\n"
+
+
+def test_reverted_file_resolves_to_matching_older_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "f.py"
+    db_file = "d.sqlite"
+    f.write_text(_V1, encoding="utf-8")
+    assert main(["digest", "f.py", "--static-only", "--db", db_file]) == 0
+    f.write_text(_V2, encoding="utf-8")
+    assert main(["digest", "f.py", "--static-only", "--db", db_file]) == 0
+    f.write_text(_V1, encoding="utf-8")  # e.g. `git checkout` of an older branch
+    assert main(["digest", "f.py", "--static-only", "--db", db_file]) == 0  # "already complete": no new snapshot
+    capsys.readouterr()
+
+    db = DigestDatabase(db_file)
+    try:
+        snap = db.resolve_snapshot_for_file("f.py")
+        assert snap is not None and snap["snapshot_id"] == 1 and snap["is_stale"] is False
+        assert [s["snapshot_id"] for s in db.list_latest_snapshots()] == [1]
+    finally:
+        db.close()
+
+    assert main(["line", "f.py", "1", "--db", db_file]) == 0
+    captured = capsys.readouterr()
+    assert "L1_B001" in captured.out and "Warning" not in captured.err
+
+
+def test_changed_file_without_redigest_warns_but_still_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "f.py"
+    f.write_text(_V2, encoding="utf-8")
+    assert main(["digest", "f.py", "--static-only", "--db", "d.sqlite"]) == 0
+    f.write_text(_V2 + "\n\ndef c():\n    return 3\n", encoding="utf-8")
+    capsys.readouterr()
+
+    for argv in (["overview", "f.py"], ["inspect", "f.py", "L1_B001"], ["line", "f.py", "5"], ["search", "Static", "--file", "f.py"]):
+        rc = main([*argv, "--db", "d.sqlite"])
+        captured = capsys.readouterr()
+        assert rc == 0, argv
+        assert "has changed since it was digested" in captured.err, argv
+        assert captured.out.strip(), argv
+
+    db = DigestDatabase("d.sqlite")
+    try:
+        assert db.resolve_snapshot_for_file("f.py")["is_stale"] is True
+    finally:
+        db.close()
+
+
+def test_missing_file_is_not_reported_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "f.py"
+    f.write_text(_V1, encoding="utf-8")
+    assert main(["digest", "f.py", "--static-only", "--db", "d.sqlite"]) == 0
+    f.unlink()
+
+    db = DigestDatabase("d.sqlite")
+    try:
+        snap = db.resolve_snapshot_for_file("f.py")
+        assert snap is not None and snap["is_stale"] is False and snap["on_disk_sha256"] is None
+    finally:
+        db.close()
+
+
+def test_on_disk_match_beats_generator_and_completeness_preferences(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    f = tmp_path / "orders.php"
+    shutil.copy(FIXTURE, f)
+    db = DigestDatabase("d.sqlite")
+    try:
+        static_v1 = run_pipeline_with_incremental_cache("orders.php", db, StaticOnlyLLMClient(), max_active_tokens=350)
+        f.write_text(FIXTURE.read_text(encoding="utf-8") + "\n<?php echo 'v2';\n", encoding="utf-8")
+        run_pipeline_with_incremental_cache("orders.php", db, MockLLMClient(), max_active_tokens=350)
+        shutil.copy(FIXTURE, f)
+        # The only snapshot of the on-disk content is a static one; an LLM digest of other content must not win.
+        assert db.resolve_snapshot_for_file("orders.php")["snapshot_id"] == static_v1["snapshot_id"]
+
+        # A partial digest of the on-disk content beats a complete digest of different content (correct lines).
+        f.write_text(FIXTURE.read_text(encoding="utf-8") + "\n<?php echo 'v3';\n", encoding="utf-8")
+        with pytest.raises(RuntimeError):
+            run_pipeline_with_incremental_cache("orders.php", db, _FailAfterFirstCall(), max_active_tokens=350)
+        snap = db.resolve_snapshot_for_file("orders.php")
+        assert snap["is_complete"] == 0 and snap["is_stale"] is False
+    finally:
+        db.close()

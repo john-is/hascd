@@ -24,6 +24,7 @@ def test_fts5_after_update_trigger_and_full_column_upsert_integrity(tmp_path: Pa
             git_commit_time="2026-10-01T00:00:00Z",
             git_is_dirty=0,
             language="python",
+            generator_fingerprint="test-generator",
         )
 
         node_v1 = DigestNode(
@@ -109,6 +110,7 @@ def test_adversarial_fts5_queries_never_raise_syntax_error(tmp_path: Path) -> No
             git_commit_time="2026-10-01T00:00:00Z",
             git_is_dirty=0,
             language="php",
+            generator_fingerprint="test-generator",
         )
         node = DigestNode(
             block_id="L1_B001",

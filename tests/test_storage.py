@@ -24,6 +24,7 @@ def test_storage_lineage_and_fts5(tmp_path: Path) -> None:
             git_is_dirty=0,
             language="php",
             domain_hint="Insurance claims",
+            generator_fingerprint="test-generator",
         )
         assert not complete
         assert snap_id > 0

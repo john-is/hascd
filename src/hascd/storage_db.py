@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS {table_name} (
     domain_hint TEXT,
     digested_at TEXT NOT NULL,
     generator_fingerprint TEXT NOT NULL DEFAULT '',
+    generator_identity TEXT NOT NULL DEFAULT '',
     UNIQUE(file_path, git_commit_hash, file_sha256, generator_fingerprint)
 );
 """
@@ -231,6 +232,50 @@ CREATE TABLE IF NOT EXISTS {table_name} (
 # Fingerprint assigned to snapshots created before generator fingerprints existed (schema v1).
 # It never equals a real fingerprint, so legacy digests stay queryable but are never reused as cache.
 LEGACY_GENERATOR_FINGERPRINT = "legacy"
+
+# generator_identity of the zero-LLM --static-only client. Queries rank such digests below LLM digests
+# of the same file version, so a later --static-only run never hides an LLM digest.
+STATIC_ONLY_GENERATOR_IDENTITY = "static-only"
+
+
+def file_sha256_if_exists(path: str) -> str | None:
+    """Return the SHA-256 of the file at path, or None if it does not exist or cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest() if os.path.isfile(path) else None
+    except OSError:
+        return None
+
+
+def pick_preferred_snapshot(rows: list[dict[str, Any]], current_sha256: str | None = None) -> dict[str, Any] | None:
+    """Choose which snapshot of ONE file_path queries should show.
+
+    rows need snapshot_id, file_sha256, generator_identity and is_complete (has a root node).
+    current_sha256 is the SHA-256 of the file as it is on disk now (None if unknown or missing).
+
+    0. If some snapshots match the file on disk, consider only those: their line numbers are correct.
+       This also covers reverting a file (e.g. switching git branches), where the matching snapshot is
+       older than snapshots of the version that was reverted. Otherwise fall through and the caller
+       marks the result stale.
+    1. Take the newest complete snapshot; its file_sha256 is the freshest fully digested version.
+       Incomplete snapshots (failed or interrupted digests) never hide a complete one.
+    2. Among complete snapshots of that same file version, prefer LLM digests over --static-only ones,
+       then the newest.
+    3. If nothing is complete, fall back to the newest snapshot so partial results stay visible.
+    """
+    if not rows:
+        return None
+    if current_sha256 is not None:
+        on_disk = [r for r in rows if r["file_sha256"] == current_sha256]
+        if on_disk:
+            rows = on_disk
+    complete = [r for r in rows if r["is_complete"]]
+    if not complete:
+        return max(rows, key=lambda r: r["snapshot_id"])
+    newest = max(complete, key=lambda r: r["snapshot_id"])
+    same_version = [r for r in complete if r["file_sha256"] == newest["file_sha256"]]
+    llm_made = [r for r in same_version if r["generator_identity"] != STATIC_ONLY_GENERATOR_IDENTITY]
+    return max(llm_made or same_version, key=lambda r: r["snapshot_id"])
+
 
 INIT_DDL = (
     """
@@ -347,7 +392,15 @@ class DigestDatabase:
         table-rebuild procedure with foreign keys disabled (so ON DELETE CASCADE does not wipe child rows).
         """
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(file_snapshots)").fetchall()}
-        if not cols or "generator_fingerprint" in cols:
+        if not cols:
+            return
+        if "generator_fingerprint" in cols:
+            if "generator_identity" not in cols:
+                # Pre-release v2 layout: only a plain column is missing, no constraint change needed.
+                with self.conn:
+                    self.conn.execute(
+                        "ALTER TABLE file_snapshots ADD COLUMN generator_identity TEXT NOT NULL DEFAULT ''"
+                    )
             return
 
         legacy_cols = (
@@ -387,13 +440,20 @@ COMMIT;
         git_is_dirty: int,
         language: str,
         domain_hint: str = "",
-        generator_fingerprint: str = "",
+        *,
+        generator_fingerprint: str,
+        generator_identity: str = "",
     ) -> tuple[int, bool]:
         """Insert or fetch file snapshot. Returns (snapshot_id, already_complete).
 
         Snapshots are keyed by file content and by generator_fingerprint (LLM client/model, prompts,
         hint, slicing and token-gate settings), so a digest made one way is never served for another.
+        generator_fingerprint is required: an empty or shared value would let different generators reuse
+        each other's digests. generator_identity is the human-readable client identity used to rank
+        snapshots in queries (see pick_preferred_snapshot).
         """
+        if not generator_fingerprint:
+            raise ValueError("generator_fingerprint must be a non-empty string")
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self.conn:
             row = self.conn.execute(
@@ -417,8 +477,9 @@ COMMIT;
                 """
                 INSERT INTO file_snapshots (
                     file_path, file_sha256, git_commit_hash, git_commit_time,
-                    git_is_dirty, language, domain_hint, digested_at, generator_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    git_is_dirty, language, domain_hint, digested_at, generator_fingerprint,
+                    generator_identity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     file_path,
@@ -430,6 +491,7 @@ COMMIT;
                     domain_hint,
                     now_iso,
                     generator_fingerprint,
+                    generator_identity,
                 ),
             )
             return int(cur.lastrowid), False
@@ -438,30 +500,31 @@ COMMIT;
         self,
         file_path: str,
         exclude_snapshot_id: int,
-        generator_fingerprint: str | None = None,
+        *,
+        generator_fingerprint: str,
     ) -> int | None:
         """Return the most recent completed snapshot_id for file_path to power incremental sync.
 
-        When generator_fingerprint is given, only snapshots produced by the same generator are eligible,
-        so cached nodes from e.g. --static-only or a different model are never reused.
+        Only snapshots produced by the same generator are eligible, so cached nodes from e.g.
+        --static-only or a different model are never reused.
         """
-        fp_clause = "AND s.generator_fingerprint = ?" if generator_fingerprint is not None else ""
-        params: tuple[Any, ...] = (file_path, exclude_snapshot_id)
-        if generator_fingerprint is not None:
-            params = (*params, generator_fingerprint)
         row = self.conn.execute(
-            f"""
+            """
             SELECT s.snapshot_id FROM file_snapshots s
             JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
-            WHERE s.file_path = ? AND s.snapshot_id != ? AND d.is_root = 1 {fp_clause}
+            WHERE s.file_path = ? AND s.snapshot_id != ? AND d.is_root = 1 AND s.generator_fingerprint = ?
             ORDER BY s.snapshot_id DESC LIMIT 1
             """,
-            params,
+            (file_path, exclude_snapshot_id, generator_fingerprint),
         ).fetchone()
         return int(row["snapshot_id"]) if row else None
 
     def resolve_snapshot_for_file(self, file_path: str) -> dict[str, Any] | None:
-        """Resolve the most recent snapshot row for file_path.
+        """Resolve the preferred snapshot row for file_path (see pick_preferred_snapshot).
+
+        When file_path exists on disk, snapshots of its current content are preferred, and the returned
+        row carries `is_stale` (True if the file changed since the chosen snapshot was digested) and
+        `on_disk_sha256` (None when the file is not on disk, in which case is_stale is False).
 
         Tries exact matches first (as given, normalized, absolute, and cwd-relative). Otherwise matches
         stored paths that end with the query on a whole path-component boundary, so `orders/index.php`
@@ -473,13 +536,14 @@ COMMIT;
         candidates = [file_path, os.path.normpath(file_path), abs_path, os.path.relpath(abs_path)]
         if os.path.exists(file_path):
             candidates.append(str(Path(file_path).resolve()))
+        on_disk_sha = file_sha256_if_exists(file_path)
 
         seen: set[str] = set()
         for cand in candidates:
             if cand in seen:
                 continue
             seen.add(cand)
-            row = self._latest_snapshot_for_exact_path(cand)
+            row = self._latest_snapshot_for_exact_path(cand, on_disk_sha)
             if row is not None:
                 return row
 
@@ -497,17 +561,45 @@ COMMIT;
             return None
         if len(matches) > 1:
             raise AmbiguousFileError(file_path, matches)
-        return self._latest_snapshot_for_exact_path(matches[0])
+        return self._latest_snapshot_for_exact_path(matches[0], on_disk_sha)
 
-    def _latest_snapshot_for_exact_path(self, file_path: str) -> dict[str, Any] | None:
-        row = self.conn.execute(
-            "SELECT * FROM file_snapshots WHERE file_path = ? ORDER BY snapshot_id DESC LIMIT 1",
+    _SNAPSHOT_WITH_COMPLETENESS_SQL = """
+        SELECT s.*,
+               EXISTS(SELECT 1 FROM digest_nodes d WHERE d.snapshot_id = s.snapshot_id AND d.is_root = 1)
+                   AS is_complete
+        FROM file_snapshots s
+    """
+
+    def _latest_snapshot_for_exact_path(self, file_path: str, on_disk_sha256: str | None) -> dict[str, Any] | None:
+        """Return the preferred snapshot stored under exactly file_path, annotated with staleness."""
+        rows = self.conn.execute(
+            self._SNAPSHOT_WITH_COMPLETENESS_SQL + " WHERE s.file_path = ?",
             (file_path,),
-        ).fetchone()
-        return dict(row) if row else None
+        ).fetchall()
+        chosen = pick_preferred_snapshot([dict(r) for r in rows], on_disk_sha256)
+        if chosen is not None:
+            chosen["on_disk_sha256"] = on_disk_sha256
+            chosen["is_stale"] = on_disk_sha256 is not None and chosen["file_sha256"] != on_disk_sha256
+        return chosen
+
+    def preferred_snapshot_ids(self) -> list[int]:
+        """Return the preferred snapshot_id of every digested file_path (see pick_preferred_snapshot).
+
+        Stored paths are resolved against the current working directory to find the on-disk version; a
+        path that does not exist there (or holds content no snapshot matches) simply gets no disk preference.
+        """
+        by_path: dict[str, list[dict[str, Any]]] = {}
+        for r in self.conn.execute(self._SNAPSHOT_WITH_COMPLETENESS_SQL).fetchall():
+            by_path.setdefault(r["file_path"], []).append(dict(r))
+        ids: list[int] = []
+        for path, rows in by_path.items():
+            chosen = pick_preferred_snapshot(rows, file_sha256_if_exists(path))
+            if chosen is not None:
+                ids.append(int(chosen["snapshot_id"]))
+        return ids
 
     def list_latest_snapshots(self) -> list[dict[str, Any]]:
-        """List the most recent snapshot per file_path along with node counts and max hierarchy level."""
+        """List the preferred snapshot per file_path along with node counts and max hierarchy level."""
         rows = self.conn.execute(
             """
             SELECT s.*,
@@ -516,12 +608,11 @@ COMMIT;
                    MAX(CASE WHEN d.is_root = 1 THEN d.summary_intent ELSE NULL END) AS root_summary
             FROM file_snapshots s
             LEFT JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
-            WHERE s.snapshot_id IN (
-                SELECT MAX(snapshot_id) FROM file_snapshots GROUP BY file_path
-            )
+            WHERE s.snapshot_id IN (SELECT value FROM json_each(?))
             GROUP BY s.snapshot_id
             ORDER BY s.file_path ASC
-            """
+            """,
+            (json.dumps(self.preferred_snapshot_ids()),),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -742,7 +833,7 @@ COMMIT;
         snapshot_id: int | None = None,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
-        """Search across a single snapshot_id or across the latest snapshot of every digested file."""
+        """Search across a single snapshot_id or across the preferred snapshot of every digested file."""
         safe_query = sanitize_fts_query(fts_query)
         if not safe_query:
             return []
@@ -768,14 +859,12 @@ COMMIT;
             FROM digest_nodes d
             JOIN file_snapshots s ON d.snapshot_id = s.snapshot_id
             JOIN digest_nodes_fts f ON d.node_uid = f.rowid
-            WHERE s.snapshot_id IN (
-                SELECT MAX(snapshot_id) FROM file_snapshots GROUP BY file_path
-            )
+            WHERE s.snapshot_id IN (SELECT value FROM json_each(?))
             AND digest_nodes_fts MATCH ?
             ORDER BY bm25(digest_nodes_fts), s.file_path ASC, d.level ASC, d.line_start ASC
             LIMIT ?
             """,
-            (safe_query, limit),
+            (json.dumps(self.preferred_snapshot_ids()), safe_query, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 

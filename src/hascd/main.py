@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import sys
@@ -52,6 +51,12 @@ def _resolve_snapshot_or_report(db: DigestDatabase, file_arg: str) -> dict[str, 
         return None
     if not snap:
         print(f"No snapshot found for '{file_arg}'. Run `hascd digest {file_arg}` first.", file=sys.stderr)
+    elif snap.get("is_stale"):
+        print(
+            f"Warning: '{file_arg}' has changed since it was digested (snapshot #{snap['snapshot_id']}); "
+            f"line numbers and summaries may not match the file. Run `hascd digest {file_arg}` to refresh.",
+            file=sys.stderr,
+        )
     return snap
 
 
@@ -248,6 +253,8 @@ def _cmd_overview(args: argparse.Namespace) -> int:
         print(f"Max Level  : L{max_lvl}")
         if root:
             print(f"Root [{root['block_id']} L{root['line_start']}-L{root['line_end']}]: {root['summary_intent']}")
+        else:
+            print("Root       : (incomplete digest; no root node - rerun `hascd digest` to finish it)")
 
         drill_lvl = max(1, max_lvl - 1)
         lvl_nodes = db.get_nodes_by_level(snap_id, drill_lvl)
@@ -379,7 +386,7 @@ def _cmd_symbols(args: argparse.Namespace) -> int:
                     return 1
                 snap = None  # The local file exists: extract from it directly below.
             # Ignore the stored snapshot when the file on disk has changed since it was digested.
-            if snap and p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() != snap["file_sha256"]:
+            if snap and snap.get("is_stale"):
                 snap = None
             if snap:
                 source_label = snap["file_path"]

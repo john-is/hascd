@@ -16,7 +16,7 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from hascd.ast_slicer import SlicePacket, estimate_tokens
-from hascd.storage_db import DigestNode
+from hascd.storage_db import STATIC_ONLY_GENERATOR_IDENTITY, DigestNode
 
 DEFAULT_OPENAI_URL = "http://localhost:8080/v1/chat/completions"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions"
@@ -25,6 +25,7 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:7b"
 
 # Bump whenever the user-prompt layout or token-gate trimming logic changes in a way that alters LLM output.
 # (System prompt text is hashed automatically into the generator fingerprint.)
+# tests/test_regression_digest_versions_golden.py fails until this is bumped after such a change.
 PROMPT_FORMAT_VERSION = "1"
 
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
@@ -167,7 +168,7 @@ class MockLLMClient:
 class StaticOnlyLLMClient:
     """Zero-LLM static synthesizer extracting CST preconditions, state reads, and symbol edges offline."""
 
-    cache_identity = "static-only"
+    cache_identity = STATIC_ONLY_GENERATOR_IDENTITY
 
     def generate_digest_node(
         self,
