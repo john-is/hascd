@@ -23,6 +23,10 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434/v1/chat/completions"
 DEFAULT_LLM_MODEL = "local-12b"
 DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:7b"
 
+# Bump whenever the user-prompt layout or token-gate trimming logic changes in a way that alters LLM output.
+# (System prompt text is hashed automatically into the generator fingerprint.)
+PROMPT_FORMAT_VERSION = "1"
+
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 
@@ -60,7 +64,11 @@ def extract_json_payload(raw_text: str) -> str:
 
 
 class LLMClient(Protocol):
-    """Protocol for LLM clients generating structured DigestNodes."""
+    """Protocol for LLM clients generating structured DigestNodes.
+
+    Clients should also expose a `cache_identity: str` attribute naming the generator (e.g. model and
+    endpoint); it is folded into the cache fingerprint. Clients without one fall back to their class name.
+    """
 
     def generate_digest_node(
         self,
@@ -73,6 +81,8 @@ class LLMClient(Protocol):
 
 class MockLLMClient:
     """Deterministic mock LLM client for offline unit & integration testing."""
+
+    cache_identity = "mock"
 
     def __init__(self) -> None:
         self.call_count: int = 0
@@ -156,6 +166,8 @@ class MockLLMClient:
 
 class StaticOnlyLLMClient:
     """Zero-LLM static synthesizer extracting CST preconditions, state reads, and symbol edges offline."""
+
+    cache_identity = "static-only"
 
     def generate_digest_node(
         self,
@@ -245,6 +257,11 @@ class OpenAILLMClient:
         self.api_key = api_key or os.environ.get("HASCD_LLM_API_KEY") or "EMPTY"
         self.max_attempts = max(1, max_attempts)
         self.retry_backoff = max(0.0, retry_backoff)
+
+    @property
+    def cache_identity(self) -> str:
+        # The endpoint is included because some servers (e.g. llama.cpp) ignore the model name.
+        return f"openai-compatible|{self.base_url}|{self.model_name}"
 
     def generate_digest_node(
         self,

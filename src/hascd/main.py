@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -24,7 +25,7 @@ from hascd.digester_loop import (
 )
 from hascd.incremental_sync import run_pipeline_with_incremental_cache
 from hascd.language_profiles import PROFILES, get_parser_and_profile, is_supported_file
-from hascd.storage_db import DigestDatabase
+from hascd.storage_db import AmbiguousFileError, DigestDatabase
 from hascd.symbol_indexer import extract_file_symbols
 
 DEFAULT_DB_PATH = ".generated/hascd/code_digests.sqlite"
@@ -34,6 +35,24 @@ SUBCOMMANDS = {"digest", "overview", "inspect", "line", "search", "symbols"}
 
 def _resolve_default_db() -> str:
     return os.environ.get("HASCD_DB") or DEFAULT_DB_PATH
+
+
+def _print_ambiguous(err: AmbiguousFileError) -> None:
+    print(f"Error: '{err.query}' matches multiple digested files; pass a longer path:", file=sys.stderr)
+    for cand in err.candidates:
+        print(f"  - {cand}", file=sys.stderr)
+
+
+def _resolve_snapshot_or_report(db: DigestDatabase, file_arg: str) -> dict[str, Any] | None:
+    """Resolve a snapshot for a CLI file argument, printing an error to stderr when none (or several) match."""
+    try:
+        snap = db.resolve_snapshot_for_file(file_arg)
+    except AmbiguousFileError as err:
+        _print_ambiguous(err)
+        return None
+    if not snap:
+        print(f"No snapshot found for '{file_arg}'. Run `hascd digest {file_arg}` first.", file=sys.stderr)
+    return snap
 
 
 def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: str) -> None:
@@ -216,9 +235,8 @@ def _cmd_overview(args: argparse.Namespace) -> int:
                     print(f"    Root: {summary}")
             return 0
 
-        snap = db.resolve_snapshot_for_file(args.file)
+        snap = _resolve_snapshot_or_report(db, args.file)
         if not snap:
-            print(f"No snapshot found for '{args.file}'. Run `hascd digest {args.file}` first.", file=sys.stderr)
             return 1
 
         snap_id = int(snap["snapshot_id"])
@@ -248,9 +266,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
     db = DigestDatabase(args.db)
     try:
-        snap = db.resolve_snapshot_for_file(args.file)
+        snap = _resolve_snapshot_or_report(db, args.file)
         if not snap:
-            print(f"No snapshot found for '{args.file}'.", file=sys.stderr)
             return 1
 
         snap_id = int(snap["snapshot_id"])
@@ -292,9 +309,8 @@ def _cmd_line(args: argparse.Namespace) -> int:
 
     db = DigestDatabase(args.db)
     try:
-        snap = db.resolve_snapshot_for_file(args.file)
+        snap = _resolve_snapshot_or_report(db, args.file)
         if not snap:
-            print(f"No snapshot found for '{args.file}'.", file=sys.stderr)
             return 1
 
         snap_id = int(snap["snapshot_id"])
@@ -325,9 +341,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
     try:
         snap_id: int | None = None
         if args.file:
-            snap = db.resolve_snapshot_for_file(args.file)
+            snap = _resolve_snapshot_or_report(db, args.file)
             if not snap:
-                print(f"No snapshot found for '{args.file}'.", file=sys.stderr)
                 return 1
             snap_id = int(snap["snapshot_id"])
 
@@ -350,21 +365,30 @@ def _cmd_search(args: argparse.Namespace) -> int:
 def _cmd_symbols(args: argparse.Namespace) -> int:
     syms: list[dict[str, Any]] = []
     source_label = args.file
+    p = Path(args.file)
 
     # Prefer DB if snapshot exists and no explicit --lang override was requested
     if os.path.isfile(args.db) and not args.lang:
         db = DigestDatabase(args.db)
         try:
-            snap = db.resolve_snapshot_for_file(args.file)
+            try:
+                snap = db.resolve_snapshot_for_file(args.file)
+            except AmbiguousFileError as err:
+                if not p.is_file():
+                    _print_ambiguous(err)
+                    return 1
+                snap = None  # The local file exists: extract from it directly below.
+            # Ignore the stored snapshot when the file on disk has changed since it was digested.
+            if snap and p.is_file() and hashlib.sha256(p.read_bytes()).hexdigest() != snap["file_sha256"]:
+                snap = None
             if snap:
                 source_label = snap["file_path"]
                 syms = db.get_file_symbols(int(snap["snapshot_id"]), symbol_type=args.type)
         finally:
             db.close()
 
-    # On-the-fly zero-LLM static CST extraction if not yet in DB
+    # On-the-fly zero-LLM static CST extraction if not yet in DB (or the DB copy is stale)
     if not syms:
-        p = Path(args.file)
         if not p.is_file():
             print(f"Target file not found: {args.file}", file=sys.stderr)
             return 1

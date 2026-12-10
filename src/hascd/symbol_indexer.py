@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import tree_sitter
@@ -290,6 +292,19 @@ def extract_file_symbols(
     return symbols
 
 
+_WORD_IDENT_RE = re.compile(r"[A-Za-z0-9_]+")
+# A maximal identifier run whose preceding char is neither a word char nor '$'. A word-only identifier
+# occurs in a slice under the boundary rules below exactly when it appears as one of these tokens.
+_BOUNDED_WORD_RUN_RE = re.compile(r"(?<![A-Za-z0-9_$])[A-Za-z0-9_]+")
+
+
+@lru_cache(maxsize=4096)
+def _boundary_pattern(ident: str) -> re.Pattern[str]:
+    """Identifier-boundary regex for idents that are not plain word runs (e.g. '$var', 'a.b')."""
+    prefix_guard = r"(?<![a-zA-Z0-9_$])" if not ident.startswith("$") else r"(?<![a-zA-Z0-9_])"
+    return re.compile(rf"{prefix_guard}{re.escape(ident)}(?![a-zA-Z0-9_])")
+
+
 def match_symbols_for_slice(
     raw_code: str,
     all_symbols: list[dict[str, Any]],
@@ -304,6 +319,8 @@ def match_symbols_for_slice(
     """
     matched: list[str] = []
     seen_formatted: set[str] = set()
+    # Tokenize the slice once: O(len(raw_code) + len(all_symbols)) instead of one regex scan per symbol.
+    word_counts = Counter(_BOUNDED_WORD_RUN_RE.findall(raw_code))
 
     for sym in all_symbols:
         name = sym["symbol_name"]
@@ -320,17 +337,18 @@ def match_symbols_for_slice(
             is_hit = ident in raw_code or name in raw_code
         else:
             # Strict identifier boundary check (also rejects PHP '$ident' variable collisions for function names)
-            prefix_guard = r"(?<![a-zA-Z0-9_$])" if not ident.startswith("$") else r"(?<![a-zA-Z0-9_])"
-            pat = re.compile(rf"{prefix_guard}{re.escape(ident)}(?![a-zA-Z0-9_])")
-            hits = list(pat.finditer(raw_code))
-            if hits:
+            if _WORD_IDENT_RE.fullmatch(ident):
+                hit_count = word_counts.get(ident, 0)
+            else:
+                hit_count = sum(1 for _ in _boundary_pattern(ident).finditer(raw_code))
+            if hit_count:
                 # Exclude non-recursive self-definition if symbol declaration begins inside this slice
                 is_self_decl = (
                     slice_line_start > 0
                     and slice_line_end >= slice_line_start
                     and slice_line_start <= l_start <= slice_line_end
                 )
-                if is_self_decl and len(hits) <= 1:
+                if is_self_decl and hit_count <= 1:
                     is_hit = False
                 else:
                     is_hit = True

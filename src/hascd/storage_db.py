@@ -209,11 +209,10 @@ def sanitize_fts_query(raw_query: str) -> str:
     return " ".join(f'"{tok}"' for tok in tokens)
 
 
-INIT_DDL = """
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-
-CREATE TABLE IF NOT EXISTS file_snapshots (
+def _snapshots_table_ddl(table_name: str) -> str:
+    """DDL for file_snapshots; a snapshot is keyed by file content AND by how its digest was generated."""
+    return f"""
+CREATE TABLE IF NOT EXISTS {table_name} (
     snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_path TEXT NOT NULL,
     file_sha256 TEXT NOT NULL,
@@ -223,9 +222,23 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
     language TEXT NOT NULL,
     domain_hint TEXT,
     digested_at TEXT NOT NULL,
-    UNIQUE(file_path, git_commit_hash, file_sha256)
+    generator_fingerprint TEXT NOT NULL DEFAULT '',
+    UNIQUE(file_path, git_commit_hash, file_sha256, generator_fingerprint)
 );
+"""
 
+
+# Fingerprint assigned to snapshots created before generator fingerprints existed (schema v1).
+# It never equals a real fingerprint, so legacy digests stay queryable but are never reused as cache.
+LEGACY_GENERATOR_FINGERPRINT = "legacy"
+
+INIT_DDL = (
+    """
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+"""
+    + _snapshots_table_ddl("file_snapshots")
+    + """
 CREATE TABLE IF NOT EXISTS digest_nodes (
     node_uid INTEGER PRIMARY KEY AUTOINCREMENT,
     snapshot_id INTEGER NOT NULL REFERENCES file_snapshots(snapshot_id) ON DELETE CASCADE,
@@ -290,20 +303,26 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
     INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.old_rowid_placeholder_replaced_below, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
-END;
-""".replace(
-    """CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.old_rowid_placeholder_replaced_below, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
-END;""",
-    """CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
     VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
     INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
     VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json);
-END;""",
+END;
+"""
 )
+
+
+class AmbiguousFileError(LookupError):
+    """Raised when a file query matches digested snapshots of more than one distinct file path."""
+
+    def __init__(self, query: str, candidates: list[str]) -> None:
+        self.query = query
+        self.candidates = candidates
+        super().__init__(f"'{query}' matches multiple digested files: {', '.join(candidates)}")
+
+
+def _normalize_path_for_match(path: str) -> str:
+    """Normalize a path to forward-slash form without redundant './' or '..' segments."""
+    return os.path.normpath(path).replace("\\", "/")
 
 
 class DigestDatabase:
@@ -317,8 +336,44 @@ class DigestDatabase:
         self._init_db()
 
     def _init_db(self) -> None:
+        self._migrate_legacy_snapshots_table()
         with self.conn:
             self.conn.executescript(INIT_DDL)
+
+    def _migrate_legacy_snapshots_table(self) -> None:
+        """Rebuild a pre-fingerprint file_snapshots table in place, preserving all rows and child data.
+
+        SQLite cannot alter a UNIQUE constraint, so the table is recreated following SQLite's documented
+        table-rebuild procedure with foreign keys disabled (so ON DELETE CASCADE does not wipe child rows).
+        """
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(file_snapshots)").fetchall()}
+        if not cols or "generator_fingerprint" in cols:
+            return
+
+        legacy_cols = (
+            "snapshot_id, file_path, file_sha256, git_commit_hash, git_commit_time, "
+            "git_is_dirty, language, domain_hint, digested_at"
+        )
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self.conn.executescript(
+                "BEGIN;\n"
+                + _snapshots_table_ddl("file_snapshots_v2")
+                + f"""
+INSERT INTO file_snapshots_v2 ({legacy_cols}, generator_fingerprint)
+SELECT {legacy_cols}, '{LEGACY_GENERATOR_FINGERPRINT}' FROM file_snapshots;
+DROP TABLE file_snapshots;
+ALTER TABLE file_snapshots_v2 RENAME TO file_snapshots;
+COMMIT;
+"""
+            )
+        except sqlite3.Error:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         self.conn.close()
@@ -332,16 +387,22 @@ class DigestDatabase:
         git_is_dirty: int,
         language: str,
         domain_hint: str = "",
+        generator_fingerprint: str = "",
     ) -> tuple[int, bool]:
-        """Insert or fetch file snapshot. Returns (snapshot_id, already_complete)."""
+        """Insert or fetch file snapshot. Returns (snapshot_id, already_complete).
+
+        Snapshots are keyed by file content and by generator_fingerprint (LLM client/model, prompts,
+        hint, slicing and token-gate settings), so a digest made one way is never served for another.
+        """
         now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
         with self.conn:
             row = self.conn.execute(
                 """
                 SELECT snapshot_id FROM file_snapshots
                 WHERE file_path = ? AND git_commit_hash = ? AND file_sha256 = ?
+                  AND generator_fingerprint = ?
                 """,
-                (file_path, git_commit_hash, file_sha256),
+                (file_path, git_commit_hash, file_sha256, generator_fingerprint),
             ).fetchone()
 
             if row:
@@ -356,8 +417,8 @@ class DigestDatabase:
                 """
                 INSERT INTO file_snapshots (
                     file_path, file_sha256, git_commit_hash, git_commit_time,
-                    git_is_dirty, language, domain_hint, digested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    git_is_dirty, language, domain_hint, digested_at, generator_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     file_path,
@@ -368,55 +429,80 @@ class DigestDatabase:
                     language,
                     domain_hint,
                     now_iso,
+                    generator_fingerprint,
                 ),
             )
             return int(cur.lastrowid), False
 
-    def get_latest_previous_snapshot(self, file_path: str, exclude_snapshot_id: int) -> int | None:
-        """Return the most recent completed snapshot_id for file_path to power incremental sync."""
+    def get_latest_previous_snapshot(
+        self,
+        file_path: str,
+        exclude_snapshot_id: int,
+        generator_fingerprint: str | None = None,
+    ) -> int | None:
+        """Return the most recent completed snapshot_id for file_path to power incremental sync.
+
+        When generator_fingerprint is given, only snapshots produced by the same generator are eligible,
+        so cached nodes from e.g. --static-only or a different model are never reused.
+        """
+        fp_clause = "AND s.generator_fingerprint = ?" if generator_fingerprint is not None else ""
+        params: tuple[Any, ...] = (file_path, exclude_snapshot_id)
+        if generator_fingerprint is not None:
+            params = (*params, generator_fingerprint)
         row = self.conn.execute(
-            """
+            f"""
             SELECT s.snapshot_id FROM file_snapshots s
             JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
-            WHERE s.file_path = ? AND s.snapshot_id != ? AND d.is_root = 1
+            WHERE s.file_path = ? AND s.snapshot_id != ? AND d.is_root = 1 {fp_clause}
             ORDER BY s.snapshot_id DESC LIMIT 1
             """,
-            (file_path, exclude_snapshot_id),
+            params,
         ).fetchone()
         return int(row["snapshot_id"]) if row else None
 
     def resolve_snapshot_for_file(self, file_path: str) -> dict[str, Any] | None:
-        """Resolve the most recent snapshot row matching file_path (exact, normalized, or suffix match)."""
-        candidates = [file_path, str(Path(file_path))]
+        """Resolve the most recent snapshot row for file_path.
+
+        Tries exact matches first (as given, normalized, absolute, and cwd-relative). Otherwise matches
+        stored paths that end with the query on a whole path-component boundary, so `orders/index.php`
+        matches `src/orders/index.php` but `z/index.php` never matches `x/index.php`.
+
+        Raises AmbiguousFileError when the suffix match hits more than one distinct stored path.
+        """
+        abs_path = os.path.abspath(file_path)
+        candidates = [file_path, os.path.normpath(file_path), abs_path, os.path.relpath(abs_path)]
         if os.path.exists(file_path):
             candidates.append(str(Path(file_path).resolve()))
-            candidates.append(os.path.relpath(file_path))
 
         seen: set[str] = set()
         for cand in candidates:
             if cand in seen:
                 continue
             seen.add(cand)
-            row = self.conn.execute(
-                """
-                SELECT * FROM file_snapshots
-                WHERE file_path = ?
-                ORDER BY snapshot_id DESC LIMIT 1
-                """,
-                (cand,),
-            ).fetchone()
-            if row:
-                return dict(row)
+            row = self._latest_snapshot_for_exact_path(cand)
+            if row is not None:
+                return row
 
-        # Basename / suffix fallback when unambiguous or latest
-        base = os.path.basename(file_path)
+        query = _normalize_path_for_match(file_path)
+        if query in ("", ".") or query.startswith("../"):
+            return None
+
+        stored_paths = [r["file_path"] for r in self.conn.execute("SELECT DISTINCT file_path FROM file_snapshots")]
+        matches = sorted(
+            p
+            for p in stored_paths
+            if (norm := _normalize_path_for_match(p)) == query or norm.endswith("/" + query)
+        )
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise AmbiguousFileError(file_path, matches)
+        return self._latest_snapshot_for_exact_path(matches[0])
+
+    def _latest_snapshot_for_exact_path(self, file_path: str) -> dict[str, Any] | None:
         row = self.conn.execute(
-            """
-            SELECT * FROM file_snapshots
-            WHERE file_path LIKE ?
-            ORDER BY snapshot_id DESC LIMIT 1
-            """,
-            (f"%{base}",),
+            "SELECT * FROM file_snapshots WHERE file_path = ? ORDER BY snapshot_id DESC LIMIT 1",
+            (file_path,),
         ).fetchone()
         return dict(row) if row else None
 

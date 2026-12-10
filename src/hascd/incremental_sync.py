@@ -11,6 +11,9 @@ from typing import Any
 
 from hascd.ast_slicer import create_slice_packets, slice_cst
 from hascd.digester_loop import (
+    PROMPT_FORMAT_VERSION,
+    SYSTEM_PROMPT_L1,
+    SYSTEM_PROMPT_L2_PLUS,
     LLMClient,
     build_higher_level_prompt,
     build_l1_prompt,
@@ -29,6 +32,35 @@ def compute_parent_hash(child_nodes: list[dict[str, Any]]) -> str:
     """Concatenate content_hash and summary_intent of children to compute parent content hash."""
     combined = "".join(f"{c['content_hash']}:{c['summary_intent']}" for c in child_nodes)
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()
+
+
+def describe_llm_client(llm_client: LLMClient) -> str:
+    """Return a stable identity string for the generator behind llm_client."""
+    identity = getattr(llm_client, "cache_identity", None)
+    if isinstance(identity, str) and identity:
+        return identity
+    cls = type(llm_client)
+    return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def compute_generator_fingerprint(
+    llm_client: LLMClient,
+    language: str,
+    domain_hint: str,
+    max_active_tokens: int,
+    max_prompt_tokens: int,
+) -> str:
+    """Hash every setting that changes digest output, so caches never mix results from different generators."""
+    descriptor = {
+        "client": describe_llm_client(llm_client),
+        "prompt_format": PROMPT_FORMAT_VERSION,
+        "system_prompts": hashlib.sha256(f"{SYSTEM_PROMPT_L1}\0{SYSTEM_PROMPT_L2_PLUS}".encode("utf-8")).hexdigest(),
+        "language": language,
+        "domain_hint": domain_hint or "",
+        "max_active_tokens": max_active_tokens,
+        "max_prompt_tokens": max_prompt_tokens,
+    }
+    return hashlib.sha256(json.dumps(descriptor, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def batch_nodes(nodes: list[dict[str, Any]], max_batch_size: int = 6) -> list[list[dict[str, Any]]]:
@@ -95,6 +127,14 @@ def run_pipeline_with_incremental_cache(
     if not slices:
         raise ValueError(f"No code slices produced for file: {file_path}")
 
+    generator_fingerprint = compute_generator_fingerprint(
+        llm_client,
+        language=profile.name,
+        domain_hint=domain_hint,
+        max_active_tokens=max_active_tokens,
+        max_prompt_tokens=max_prompt_tokens,
+    )
+
     # SQLite Snapshot Lookup before expensive git-blame / digestion when already complete
     current_snap_id, already_complete = db.create_or_get_snapshot(
         file_path=str(file_path),
@@ -104,6 +144,7 @@ def run_pipeline_with_incremental_cache(
         git_is_dirty=provenance["git_is_dirty"],
         language=profile.name,
         domain_hint=domain_hint,
+        generator_fingerprint=generator_fingerprint,
     )
 
     if already_complete and not force:
@@ -142,7 +183,11 @@ def run_pipeline_with_incremental_cache(
     db.save_file_symbols(current_snap_id, all_symbols)
 
     # Incremental Cache Lookup (from previous snapshot)
-    prev_snap_id = None if force else db.get_latest_previous_snapshot(str(file_path), current_snap_id)
+    prev_snap_id = (
+        None
+        if force
+        else db.get_latest_previous_snapshot(str(file_path), current_snap_id, generator_fingerprint=generator_fingerprint)
+    )
 
     l1_cache: dict[str, dict[str, Any]] = {}
     if prev_snap_id is not None:
