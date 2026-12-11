@@ -24,6 +24,7 @@ def test_fts5_after_update_trigger_and_full_column_upsert_integrity(tmp_path: Pa
             git_commit_time="2026-10-01T00:00:00Z",
             git_is_dirty=0,
             language="python",
+            generator_fingerprint="test-generator",
         )
 
         node_v1 = DigestNode(
@@ -109,6 +110,7 @@ def test_adversarial_fts5_queries_never_raise_syntax_error(tmp_path: Path) -> No
             git_commit_time="2026-10-01T00:00:00Z",
             git_is_dirty=0,
             language="php",
+            generator_fingerprint="test-generator",
         )
         node = DigestNode(
             block_id="L1_B001",
@@ -155,7 +157,7 @@ def test_idempotent_reruns_preserve_symbol_count_and_true_max_level(tmp_path: Pa
                 "import os",
                 *[
                     f"def step_{i}(val):\n    cfg = os.environ.get('STEP_{i}')\n    return str(val) + str(cfg)\n"
-                    for i in range(1, 9)
+                    for i in range(1, 31)
                 ],
             ]
         ),
@@ -167,16 +169,17 @@ def test_idempotent_reruns_preserve_symbol_count_and_true_max_level(tmp_path: Pa
         r1 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)
         snap_id = r1["snapshot_id"]
         true_max_lvl = r1["max_level"]
-        assert true_max_lvl >= 3, f"Expected >= 3 hierarchy levels for 8 slices, got {true_max_lvl}"
+        assert true_max_lvl >= 3, f"Expected >= 3 hierarchy levels for 30 slices, got {true_max_lvl}"
 
         sym_count_1 = len(db.get_file_symbols(snap_id))
-        assert sym_count_1 >= 16  # 8 functions + 8 os.environ reads
+        assert sym_count_1 >= 60  # 30 functions + 30 os.environ reads
 
         # Run 2 & Run 3: exact cache hit path (`already_complete and not force`)
         r2 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)
         r3 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)
 
-        assert r2["snapshot_id"] == snap_id and r3["snapshot_id"] == snap_id
+        assert r2["snapshot_id"] == snap_id
+        assert r3["snapshot_id"] == snap_id
         assert r2["max_level"] == true_max_lvl, f"Expected cached max_level={true_max_lvl}, got {r2['max_level']}"
         assert r3["max_level"] == true_max_lvl
         assert len(db.get_file_symbols(snap_id)) == sym_count_1, "file_symbols duplicated on idempotent rerun!"

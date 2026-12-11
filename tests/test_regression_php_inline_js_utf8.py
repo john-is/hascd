@@ -154,15 +154,12 @@ def test_dual_language_php_and_js_ast_spine_coordinates() -> None:
     php_if_line = next(i + 1 for i, ln in enumerate(source_lines) if "$role === 'finance_controller'" in ln)
     js_fn_line = next(i + 1 for i, ln in enumerate(source_lines) if "function dispatchControllerApproval" in ln)
 
-    assert f"[L{php_fn_line}]" in spine_header and "render_invoice_portal" in spine_header, (
-        f"Missing outer PHP function in JS sub-slice spine:\n{spine_header}"
-    )
-    assert f"[L{php_if_line}]" in spine_header and "finance_controller" in spine_header, (
-        f"Missing outer PHP if-guard in JS sub-slice spine:\n{spine_header}"
-    )
-    assert f"[L{js_fn_line}]" in spine_header and "dispatchControllerApproval" in spine_header, (
-        f"Missing inner JS function at true file line L{js_fn_line} in spine:\n{spine_header}"
-    )
+    assert f"[L{php_fn_line}]" in spine_header, f"Missing outer PHP function in JS sub-slice spine:\n{spine_header}"
+    assert "render_invoice_portal" in spine_header, f"Missing outer PHP function in JS sub-slice spine:\n{spine_header}"
+    assert f"[L{php_if_line}]" in spine_header, f"Missing outer PHP if-guard in JS sub-slice spine:\n{spine_header}"
+    assert "finance_controller" in spine_header, f"Missing outer PHP if-guard in JS sub-slice spine:\n{spine_header}"
+    assert f"[L{js_fn_line}]" in spine_header, f"Missing inner JS function at true file line L{js_fn_line} in spine:\n{spine_header}"
+    assert "dispatchControllerApproval" in spine_header, f"Missing inner JS function at true file line L{js_fn_line} in spine:\n{spine_header}"
     # Regression guard: line 1 ("<?php") or line 2 comment must NEVER appear as a fake 0-indexed JS header
     assert "<?php" not in spine_header
     assert "Multi-byte UTF-8 header" not in spine_header

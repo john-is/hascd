@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +41,10 @@ def _epoch_and_tz_to_iso(epoch_str: str, tz_str: str) -> str:
             offset = datetime.timedelta(hours=int(m.group(2)), minutes=int(m.group(3))) * sign
             tz = datetime.timezone(offset)
         else:
-            tz = datetime.timezone.utc
+            tz = datetime.UTC
         return datetime.datetime.fromtimestamp(epoch, tz=tz).isoformat()
-    except Exception:
-        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None) -> dict[str, Any]:
@@ -51,7 +52,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
     p = Path(file_path)
     file_bytes = p.read_bytes() if p.exists() else b""
     file_sha256 = hashlib.sha256(file_bytes).hexdigest()
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now_iso = datetime.datetime.now(datetime.UTC).isoformat()
 
     commit_hash = "UNTRACKED"
     commit_time = now_iso
@@ -64,6 +65,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         r_log = subprocess.run(
             ["git", "log", "-n", "1", "--format=%H|%cI", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -76,6 +78,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         r_status = subprocess.run(
             ["git", "status", "--porcelain", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -91,6 +94,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
             r_line = subprocess.run(
                 ["git", "log", "-n", "1", "-L", f"{start_l},{end_l}:{file_name}", "--format=%H|%cI", "--no-patch"],
                 cwd=file_dir,
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -100,7 +104,8 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
                 if len(line_parts) == 2:
                     last_modified_commit, last_modified_time = line_parts[0], line_parts[1]
 
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # git missing, timed out, or emitted undecodable output: keep the file-level provenance.
         last_modified_commit = commit_hash
         last_modified_time = commit_time
 
@@ -136,6 +141,7 @@ def get_line_blame_map(
         r_blame = subprocess.run(
             ["git", "blame", "--line-porcelain", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=15,
@@ -148,6 +154,7 @@ def get_line_blame_map(
         r_rev = subprocess.run(
             ["git", "log", "--format=%H", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -157,7 +164,7 @@ def get_line_blame_map(
             total = len(shas)
             for idx, s_hash in enumerate(shas):
                 commit_rank[s_hash] = total - idx
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return {}
 
     raw_entries: list[tuple[int, str, int, str]] = []
@@ -209,11 +216,10 @@ def sanitize_fts_query(raw_query: str) -> str:
     return " ".join(f'"{tok}"' for tok in tokens)
 
 
-INIT_DDL = """
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-
-CREATE TABLE IF NOT EXISTS file_snapshots (
+def _snapshots_table_ddl(table_name: str) -> str:
+    """DDL for file_snapshots; a snapshot is keyed by file content AND by how its digest was generated."""
+    return f"""
+CREATE TABLE IF NOT EXISTS {table_name} (
     snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
     file_path TEXT NOT NULL,
     file_sha256 TEXT NOT NULL,
@@ -223,9 +229,68 @@ CREATE TABLE IF NOT EXISTS file_snapshots (
     language TEXT NOT NULL,
     domain_hint TEXT,
     digested_at TEXT NOT NULL,
-    UNIQUE(file_path, git_commit_hash, file_sha256)
+    generator_fingerprint TEXT NOT NULL DEFAULT '',
+    generator_identity TEXT NOT NULL DEFAULT '',
+    UNIQUE(file_path, git_commit_hash, file_sha256, generator_fingerprint)
 );
+"""
 
+
+# Fingerprint assigned to snapshots created before generator fingerprints existed (schema v1).
+# It never equals a real fingerprint, so legacy digests stay queryable but are never reused as cache.
+LEGACY_GENERATOR_FINGERPRINT = "legacy"
+
+# generator_identity of the zero-LLM --static-only client. Queries rank such digests below LLM digests
+# of the same file version, so a later --static-only run never hides an LLM digest.
+STATIC_ONLY_GENERATOR_IDENTITY = "static-only"
+
+
+def file_sha256_if_exists(path: str) -> str | None:
+    """Return the SHA-256 of the file at path, or None if it does not exist or cannot be read."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest() if os.path.isfile(path) else None
+    except OSError:
+        return None
+
+
+def pick_preferred_snapshot(rows: list[dict[str, Any]], current_sha256: str | None = None) -> dict[str, Any] | None:
+    """Choose which snapshot of ONE file_path queries should show.
+
+    rows need snapshot_id, file_sha256, generator_identity and is_complete (has a root node).
+    current_sha256 is the SHA-256 of the file as it is on disk now (None if unknown or missing).
+
+    0. If some snapshots match the file on disk, consider only those: their line numbers are correct.
+       This also covers reverting a file (e.g. switching git branches), where the matching snapshot is
+       older than snapshots of the version that was reverted. Otherwise fall through and the caller
+       marks the result stale.
+    1. Take the newest complete snapshot; its file_sha256 is the freshest fully digested version.
+       Incomplete snapshots (failed or interrupted digests) never hide a complete one.
+    2. Among complete snapshots of that same file version, prefer LLM digests over --static-only ones,
+       then the newest.
+    3. If nothing is complete, fall back to the newest snapshot so partial results stay visible.
+    """
+    if not rows:
+        return None
+    if current_sha256 is not None:
+        on_disk = [r for r in rows if r["file_sha256"] == current_sha256]
+        if on_disk:
+            rows = on_disk
+    complete = [r for r in rows if r["is_complete"]]
+    if not complete:
+        return max(rows, key=lambda r: r["snapshot_id"])
+    newest = max(complete, key=lambda r: r["snapshot_id"])
+    same_version = [r for r in complete if r["file_sha256"] == newest["file_sha256"]]
+    llm_made = [r for r in same_version if r["generator_identity"] != STATIC_ONLY_GENERATOR_IDENTITY]
+    return max(llm_made or same_version, key=lambda r: r["snapshot_id"])
+
+
+INIT_DDL = (
+    """
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+"""
+    + _snapshots_table_ddl("file_snapshots")
+    + """
 CREATE TABLE IF NOT EXISTS digest_nodes (
     node_uid INTEGER PRIMARY KEY AUTOINCREMENT,
     snapshot_id INTEGER NOT NULL REFERENCES file_snapshots(snapshot_id) ON DELETE CASCADE,
@@ -242,6 +307,9 @@ CREATE TABLE IF NOT EXISTS digest_nodes (
     mutations_effects_json TEXT NOT NULL,
     cross_refs_json TEXT NOT NULL,
     summary_intent TEXT NOT NULL,
+    code_text TEXT NOT NULL DEFAULT '',
+    -- Comma-separated summary defects (digester_loop.DEFECT_LABELS keys) that survived the corrective retry.
+    quality_flags TEXT NOT NULL DEFAULT '',
     UNIQUE(snapshot_id, block_id)
 );
 
@@ -261,6 +329,23 @@ CREATE TABLE IF NOT EXISTS file_symbols (
     line_end INTEGER
 );
 
+-- Vectors of summaries and code chunks, keyed by the text's hash so a text is embedded once per model and size.
+-- dims is the requested size (0 = the model's native size); the stored vector is L2-normalized float32.
+CREATE TABLE IF NOT EXISTS node_embeddings (
+    text_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (text_hash, model, dims)
+);
+
+-- The embedding model and size search uses (one row). Changed only by a completed `hascd embed` switch.
+CREATE TABLE IF NOT EXISTS embedding_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_snapshots_lookup ON file_snapshots(file_path, git_commit_hash);
 CREATE INDEX IF NOT EXISTS idx_nodes_level ON digest_nodes(snapshot_id, level);
 CREATE INDEX IF NOT EXISTS idx_nodes_lines ON digest_nodes(snapshot_id, line_start, line_end);
@@ -274,36 +359,48 @@ CREATE VIRTUAL TABLE IF NOT EXISTS digest_nodes_fts USING fts5(
     inputs_reads_json,
     mutations_effects_json,
     cross_refs_json,
+    code_text,
     content='digest_nodes',
     content_rowid='node_uid'
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_ai AFTER INSERT ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json);
+    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json, new.code_text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_ad AFTER DELETE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json, old.code_text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.old_rowid_placeholder_replaced_below, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json, old.code_text);
+    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json, new.code_text);
 END;
-""".replace(
-    """CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.old_rowid_placeholder_replaced_below, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
-END;""",
-    """CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
-    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json);
-END;""",
+"""
 )
+
+
+class AmbiguousFileError(LookupError):
+    """Raised when a file query matches digested snapshots of more than one distinct file path."""
+
+    def __init__(self, query: str, candidates: list[str]) -> None:
+        self.query = query
+        self.candidates = candidates
+        super().__init__(f"'{query}' matches multiple digested files: {', '.join(candidates)}")
+
+
+def embedding_text_hash(text: str) -> str:
+    """Key of an embedded text (a summary or a code chunk) in node_embeddings."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _normalize_path_for_match(path: str) -> str:
+    """Normalize a path to forward-slash form without redundant './' or '..' segments."""
+    return os.path.normpath(path).replace("\\", "/")
 
 
 class DigestDatabase:
@@ -317,8 +414,83 @@ class DigestDatabase:
         self._init_db()
 
     def _init_db(self) -> None:
+        self._migrate_legacy_snapshots_table()
+        rebuild_fts = self._migrate_code_text_column()
+        self._migrate_quality_flags_column()
         with self.conn:
             self.conn.executescript(INIT_DDL)
+            if rebuild_fts:
+                self.conn.execute("INSERT INTO digest_nodes_fts(digest_nodes_fts) VALUES('rebuild')")
+
+    def _migrate_code_text_column(self) -> bool:
+        """Add digest_nodes.code_text and drop the old search index so INIT_DDL recreates it with that column.
+
+        FTS5 tables cannot gain columns, so the index and its sync triggers are dropped and rebuilt from
+        digest_nodes. Returns True when the caller must rebuild the index after recreating it.
+        """
+        node_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(digest_nodes)").fetchall()}
+        if not node_cols:
+            return False
+        fts_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(digest_nodes_fts)").fetchall()}
+        if "code_text" in node_cols and (not fts_cols or "code_text" in fts_cols):
+            return False
+        with self.conn:
+            if "code_text" not in node_cols:
+                self.conn.execute("ALTER TABLE digest_nodes ADD COLUMN code_text TEXT NOT NULL DEFAULT ''")
+            for trigger in ("trg_digest_nodes_ai", "trg_digest_nodes_ad", "trg_digest_nodes_au"):
+                self.conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            self.conn.execute("DROP TABLE IF EXISTS digest_nodes_fts")
+        return True
+
+    def _migrate_quality_flags_column(self) -> None:
+        """Add digest_nodes.quality_flags to databases created before it existed (existing nodes: no flags)."""
+        node_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(digest_nodes)").fetchall()}
+        if node_cols and "quality_flags" not in node_cols:
+            with self.conn:
+                self.conn.execute("ALTER TABLE digest_nodes ADD COLUMN quality_flags TEXT NOT NULL DEFAULT ''")
+
+    def _migrate_legacy_snapshots_table(self) -> None:
+        """Rebuild a pre-fingerprint file_snapshots table in place, preserving all rows and child data.
+
+        SQLite cannot alter a UNIQUE constraint, so the table is recreated following SQLite's documented
+        table-rebuild procedure with foreign keys disabled (so ON DELETE CASCADE does not wipe child rows).
+        """
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(file_snapshots)").fetchall()}
+        if not cols:
+            return
+        if "generator_fingerprint" in cols:
+            if "generator_identity" not in cols:
+                # Pre-release v2 layout: only a plain column is missing, no constraint change needed.
+                with self.conn:
+                    self.conn.execute(
+                        "ALTER TABLE file_snapshots ADD COLUMN generator_identity TEXT NOT NULL DEFAULT ''"
+                    )
+            return
+
+        legacy_cols = (
+            "snapshot_id, file_path, file_sha256, git_commit_hash, git_commit_time, "
+            "git_is_dirty, language, domain_hint, digested_at"
+        )
+        self.conn.commit()
+        self.conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self.conn.executescript(
+                "BEGIN;\n"
+                + _snapshots_table_ddl("file_snapshots_v2")
+                + f"""
+INSERT INTO file_snapshots_v2 ({legacy_cols}, generator_fingerprint)
+SELECT {legacy_cols}, '{LEGACY_GENERATOR_FINGERPRINT}' FROM file_snapshots;
+DROP TABLE file_snapshots;
+ALTER TABLE file_snapshots_v2 RENAME TO file_snapshots;
+COMMIT;
+"""
+            )
+        except sqlite3.Error:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        finally:
+            self.conn.execute("PRAGMA foreign_keys = ON")
 
     def close(self) -> None:
         self.conn.close()
@@ -332,16 +504,29 @@ class DigestDatabase:
         git_is_dirty: int,
         language: str,
         domain_hint: str = "",
+        *,
+        generator_fingerprint: str,
+        generator_identity: str = "",
     ) -> tuple[int, bool]:
-        """Insert or fetch file snapshot. Returns (snapshot_id, already_complete)."""
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        """Insert or fetch file snapshot. Returns (snapshot_id, already_complete).
+
+        Snapshots are keyed by file content and by generator_fingerprint (LLM client/model, prompts,
+        hint, slicing and token-gate settings), so a digest made one way is never served for another.
+        generator_fingerprint is required: an empty or shared value would let different generators reuse
+        each other's digests. generator_identity is the human-readable client identity used to rank
+        snapshots in queries (see pick_preferred_snapshot).
+        """
+        if not generator_fingerprint:
+            raise ValueError("generator_fingerprint must be a non-empty string")
+        now_iso = datetime.datetime.now(datetime.UTC).isoformat()
         with self.conn:
             row = self.conn.execute(
                 """
                 SELECT snapshot_id FROM file_snapshots
                 WHERE file_path = ? AND git_commit_hash = ? AND file_sha256 = ?
+                  AND generator_fingerprint = ?
                 """,
-                (file_path, git_commit_hash, file_sha256),
+                (file_path, git_commit_hash, file_sha256, generator_fingerprint),
             ).fetchone()
 
             if row:
@@ -356,8 +541,9 @@ class DigestDatabase:
                 """
                 INSERT INTO file_snapshots (
                     file_path, file_sha256, git_commit_hash, git_commit_time,
-                    git_is_dirty, language, domain_hint, digested_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    git_is_dirty, language, domain_hint, digested_at, generator_fingerprint,
+                    generator_identity
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     file_path,
@@ -368,74 +554,132 @@ class DigestDatabase:
                     language,
                     domain_hint,
                     now_iso,
+                    generator_fingerprint,
+                    generator_identity,
                 ),
             )
-            return int(cur.lastrowid), False
+            if cur.lastrowid is None:  # sqlite3 always sets it after a successful single-row INSERT
+                raise RuntimeError(f"Inserting a snapshot for {file_path!r} returned no row id")
+            return cur.lastrowid, False
 
-    def get_latest_previous_snapshot(self, file_path: str, exclude_snapshot_id: int) -> int | None:
-        """Return the most recent completed snapshot_id for file_path to power incremental sync."""
+    def get_latest_previous_snapshot(
+        self,
+        file_path: str,
+        exclude_snapshot_id: int,
+        *,
+        generator_fingerprint: str,
+    ) -> int | None:
+        """Return the most recent completed snapshot_id for file_path to power incremental sync.
+
+        Only snapshots produced by the same generator are eligible, so cached nodes from e.g.
+        --static-only or a different model are never reused.
+        """
         row = self.conn.execute(
             """
             SELECT s.snapshot_id FROM file_snapshots s
             JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
-            WHERE s.file_path = ? AND s.snapshot_id != ? AND d.is_root = 1
+            WHERE s.file_path = ? AND s.snapshot_id != ? AND d.is_root = 1 AND s.generator_fingerprint = ?
             ORDER BY s.snapshot_id DESC LIMIT 1
             """,
-            (file_path, exclude_snapshot_id),
+            (file_path, exclude_snapshot_id, generator_fingerprint),
         ).fetchone()
         return int(row["snapshot_id"]) if row else None
 
     def resolve_snapshot_for_file(self, file_path: str) -> dict[str, Any] | None:
-        """Resolve the most recent snapshot row matching file_path (exact, normalized, or suffix match)."""
-        candidates = [file_path, str(Path(file_path))]
+        """Resolve the preferred snapshot row for file_path (see pick_preferred_snapshot).
+
+        When file_path exists on disk, snapshots of its current content are preferred, and the returned
+        row carries `is_stale` (True if the file changed since the chosen snapshot was digested) and
+        `on_disk_sha256` (None when the file is not on disk, in which case is_stale is False).
+
+        Tries exact matches first (as given, normalized, absolute, and cwd-relative). Otherwise matches
+        stored paths that end with the query on a whole path-component boundary, so `orders/index.php`
+        matches `src/orders/index.php` but `z/index.php` never matches `x/index.php`.
+
+        Raises AmbiguousFileError when the suffix match hits more than one distinct stored path.
+        """
+        abs_path = os.path.abspath(file_path)
+        candidates = [file_path, os.path.normpath(file_path), abs_path, os.path.relpath(abs_path)]
         if os.path.exists(file_path):
             candidates.append(str(Path(file_path).resolve()))
-            candidates.append(os.path.relpath(file_path))
+        on_disk_sha = file_sha256_if_exists(file_path)
 
         seen: set[str] = set()
         for cand in candidates:
             if cand in seen:
                 continue
             seen.add(cand)
-            row = self.conn.execute(
-                """
-                SELECT * FROM file_snapshots
-                WHERE file_path = ?
-                ORDER BY snapshot_id DESC LIMIT 1
-                """,
-                (cand,),
-            ).fetchone()
-            if row:
-                return dict(row)
+            row = self._latest_snapshot_for_exact_path(cand, on_disk_sha)
+            if row is not None:
+                return row
 
-        # Basename / suffix fallback when unambiguous or latest
-        base = os.path.basename(file_path)
-        row = self.conn.execute(
-            """
-            SELECT * FROM file_snapshots
-            WHERE file_path LIKE ?
-            ORDER BY snapshot_id DESC LIMIT 1
-            """,
-            (f"%{base}",),
-        ).fetchone()
-        return dict(row) if row else None
+        query = _normalize_path_for_match(file_path)
+        if query in ("", ".") or query.startswith("../"):
+            return None
+
+        stored_paths = [r["file_path"] for r in self.conn.execute("SELECT DISTINCT file_path FROM file_snapshots")]
+        matches = sorted(
+            p
+            for p in stored_paths
+            if (norm := _normalize_path_for_match(p)) == query or norm.endswith("/" + query)
+        )
+        if not matches:
+            return None
+        if len(matches) > 1:
+            raise AmbiguousFileError(file_path, matches)
+        return self._latest_snapshot_for_exact_path(matches[0], on_disk_sha)
+
+    _SNAPSHOT_WITH_COMPLETENESS_SQL = """
+        SELECT s.*,
+               EXISTS(SELECT 1 FROM digest_nodes d WHERE d.snapshot_id = s.snapshot_id AND d.is_root = 1)
+                   AS is_complete
+        FROM file_snapshots s
+    """
+
+    def _latest_snapshot_for_exact_path(self, file_path: str, on_disk_sha256: str | None) -> dict[str, Any] | None:
+        """Return the preferred snapshot stored under exactly file_path, annotated with staleness."""
+        rows = self.conn.execute(
+            self._SNAPSHOT_WITH_COMPLETENESS_SQL + " WHERE s.file_path = ?",
+            (file_path,),
+        ).fetchall()
+        chosen = pick_preferred_snapshot([dict(r) for r in rows], on_disk_sha256)
+        if chosen is not None:
+            chosen["on_disk_sha256"] = on_disk_sha256
+            chosen["is_stale"] = on_disk_sha256 is not None and chosen["file_sha256"] != on_disk_sha256
+        return chosen
+
+    def preferred_snapshot_ids(self) -> list[int]:
+        """Return the preferred snapshot_id of every digested file_path (see pick_preferred_snapshot).
+
+        Stored paths are resolved against the current working directory to find the on-disk version; a
+        path that does not exist there (or holds content no snapshot matches) simply gets no disk preference.
+        """
+        by_path: dict[str, list[dict[str, Any]]] = {}
+        for r in self.conn.execute(self._SNAPSHOT_WITH_COMPLETENESS_SQL).fetchall():
+            by_path.setdefault(r["file_path"], []).append(dict(r))
+        ids: list[int] = []
+        for path, rows in by_path.items():
+            chosen = pick_preferred_snapshot(rows, file_sha256_if_exists(path))
+            if chosen is not None:
+                ids.append(int(chosen["snapshot_id"]))
+        return ids
 
     def list_latest_snapshots(self) -> list[dict[str, Any]]:
-        """List the most recent snapshot per file_path along with node counts and max hierarchy level."""
+        """List the preferred snapshot per file_path along with node counts and max hierarchy level."""
         rows = self.conn.execute(
             """
             SELECT s.*,
                    COUNT(d.node_uid) AS node_count,
                    COALESCE(MAX(d.level), 0) AS max_level,
-                   MAX(CASE WHEN d.is_root = 1 THEN d.summary_intent ELSE NULL END) AS root_summary
+                   MAX(CASE WHEN d.is_root = 1 THEN d.summary_intent ELSE NULL END) AS root_summary,
+                   MAX(CASE WHEN d.is_root = 1 THEN d.quality_flags ELSE NULL END) AS root_quality_flags
             FROM file_snapshots s
             LEFT JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
-            WHERE s.snapshot_id IN (
-                SELECT MAX(snapshot_id) FROM file_snapshots GROUP BY file_path
-            )
+            WHERE s.snapshot_id IN (SELECT value FROM json_each(?))
             GROUP BY s.snapshot_id
             ORDER BY s.file_path ASC
-            """
+            """,
+            (json.dumps(self.preferred_snapshot_ids()),),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -498,8 +742,15 @@ class DigestDatabase:
         last_commit: str = "",
         last_time: str = "",
         is_root: bool = False,
+        code_text: str = "",
+        quality_flags: list[str] | tuple[str, ...] = (),
     ) -> int:
-        """Persist or update a DigestNode (keeping FTS5 strictly synchronized) and its lineage edges."""
+        """Persist or update a DigestNode (keeping FTS5 strictly synchronized) and its lineage edges.
+
+        `code_text` is the source of a Level 1 slice. It is full-text indexed so searches also find literal
+        names in the code (status codes, keys, comments) that the summary does not mention.
+        `quality_flags` are the summary defects that survived the corrective retry, shown to users as warnings.
+        """
         with self.conn:
             if is_root:
                 # Ensure only one root flag exists per snapshot upon re-digestion
@@ -514,8 +765,8 @@ class DigestDatabase:
                     snapshot_id, block_id, level, is_root, line_start, line_end,
                     last_modified_commit, last_modified_time, content_hash,
                     preconditions_json, inputs_reads_json, mutations_effects_json,
-                    cross_refs_json, summary_intent
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cross_refs_json, summary_intent, code_text, quality_flags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(snapshot_id, block_id) DO UPDATE SET
                     level = excluded.level,
                     is_root = excluded.is_root,
@@ -528,7 +779,9 @@ class DigestDatabase:
                     inputs_reads_json = excluded.inputs_reads_json,
                     mutations_effects_json = excluded.mutations_effects_json,
                     cross_refs_json = excluded.cross_refs_json,
-                    summary_intent = excluded.summary_intent
+                    summary_intent = excluded.summary_intent,
+                    code_text = excluded.code_text,
+                    quality_flags = excluded.quality_flags
                 """,
                 (
                     snapshot_id,
@@ -545,6 +798,8 @@ class DigestDatabase:
                     json.dumps(node.mutations_and_side_effects),
                     json.dumps(node.cross_references),
                     node.summary_intent,
+                    code_text,
+                    ",".join(quality_flags),
                 ),
             )
 
@@ -656,7 +911,7 @@ class DigestDatabase:
         snapshot_id: int | None = None,
         limit: int = 8,
     ) -> list[dict[str, Any]]:
-        """Search across a single snapshot_id or across the latest snapshot of every digested file."""
+        """Search across a single snapshot_id or across the preferred snapshot of every digested file."""
         safe_query = sanitize_fts_query(fts_query)
         if not safe_query:
             return []
@@ -682,14 +937,12 @@ class DigestDatabase:
             FROM digest_nodes d
             JOIN file_snapshots s ON d.snapshot_id = s.snapshot_id
             JOIN digest_nodes_fts f ON d.node_uid = f.rowid
-            WHERE s.snapshot_id IN (
-                SELECT MAX(snapshot_id) FROM file_snapshots GROUP BY file_path
-            )
+            WHERE s.snapshot_id IN (SELECT value FROM json_each(?))
             AND digest_nodes_fts MATCH ?
             ORDER BY bm25(digest_nodes_fts), s.file_path ASC, d.level ASC, d.line_start ASC
             LIMIT ?
             """,
-            (safe_query, limit),
+            (json.dumps(self.preferred_snapshot_ids()), safe_query, limit),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -701,6 +954,13 @@ class DigestDatabase:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def count_unreliable_nodes(self, snapshot_id: int) -> int:
+        """Number of nodes whose summary defects survived the corrective retry."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM digest_nodes WHERE snapshot_id = ? AND quality_flags != ''", (snapshot_id,)
+        ).fetchone()
+        return int(row["n"])
+
     def get_all_nodes(self, snapshot_id: int) -> list[dict[str, Any]]:
         """Fetch all digest nodes ordered by level descending and line_start ascending."""
         rows = self.conn.execute(
@@ -708,3 +968,85 @@ class DigestDatabase:
             (snapshot_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_embedding_settings(self) -> tuple[str, int] | None:
+        """The (model, dims) search embeds queries with, or None before anything was embedded."""
+        row = self.conn.execute("SELECT model, dims FROM embedding_settings WHERE id = 1").fetchone()
+        return (str(row["model"]), int(row["dims"])) if row else None
+
+    def set_embedding_settings(self, model: str, dims: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO embedding_settings (id, model, dims) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET model = excluded.model, dims = excluded.dims",
+                (model, dims),
+            )
+
+    def embedding_sources(self, snapshot_ids: Sequence[int]) -> list[dict[str, Any]]:
+        """node_uid, summary_intent and code_text of every node in snapshot_ids (the texts that get embedded)."""
+        rows = self.conn.execute(
+            """
+            SELECT node_uid, summary_intent, code_text FROM digest_nodes
+            WHERE snapshot_id IN (SELECT value FROM json_each(?))
+            ORDER BY node_uid
+            """,
+            (json.dumps(list(snapshot_ids)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def stored_embedding_hashes(self, model: str, dims: int) -> set[str]:
+        rows = self.conn.execute("SELECT text_hash FROM node_embeddings WHERE model = ? AND dims = ?", (model, dims))
+        return {str(r["text_hash"]) for r in rows}
+
+    def load_embeddings(self, model: str, dims: int) -> dict[str, bytes]:
+        """text_hash -> packed vector for every stored vector of (model, dims)."""
+        rows = self.conn.execute(
+            "SELECT text_hash, vector FROM node_embeddings WHERE model = ? AND dims = ?", (model, dims)
+        )
+        return {str(r["text_hash"]): bytes(r["vector"]) for r in rows}
+
+    def embedding_vector_length(self, model: str, dims: int) -> int | None:
+        """Length of the vectors already stored for (model, dims), or None when there are none."""
+        row = self.conn.execute(
+            "SELECT length(vector) AS n FROM node_embeddings WHERE model = ? AND dims = ? LIMIT 1", (model, dims)
+        ).fetchone()
+        return int(row["n"]) // 4 if row else None
+
+    def save_embeddings(self, model: str, dims: int, rows: list[tuple[str, bytes]]) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO node_embeddings (text_hash, model, dims, vector) VALUES (?, ?, ?, ?)",
+                [(text_hash, model, dims, blob) for text_hash, blob in rows],
+            )
+
+    def nodes_with_files(self, node_uids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        """node_uid -> node row plus file_path and language."""
+        rows = self.conn.execute(
+            """
+            SELECT d.*, s.file_path, s.language
+            FROM digest_nodes d JOIN file_snapshots s ON d.snapshot_id = s.snapshot_id
+            WHERE d.node_uid IN (SELECT value FROM json_each(?))
+            """,
+            (json.dumps(list(node_uids)),),
+        ).fetchall()
+        return {int(r["node_uid"]): dict(r) for r in rows}
+
+    def prune_embeddings(self, keep_model: str, keep_dims: int, keep_hashes: set[str]) -> int:
+        """Delete vectors of every other model/size, and vectors whose text_hash is not in keep_hashes."""
+        with self.conn:
+            self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS keep_hashes (text_hash TEXT PRIMARY KEY)")
+            self.conn.execute("DELETE FROM keep_hashes")
+            self.conn.executemany("INSERT OR IGNORE INTO keep_hashes VALUES (?)", [(h,) for h in keep_hashes])
+            cur = self.conn.execute(
+                """
+                DELETE FROM node_embeddings
+                WHERE NOT (model = ? AND dims = ?)
+                OR text_hash NOT IN (SELECT text_hash FROM keep_hashes)
+                """,
+                (keep_model, keep_dims),
+            )
+            self.conn.execute("DROP TABLE keep_hashes")
+        return cur.rowcount
+
+    def all_snapshot_ids(self) -> list[int]:
+        return [int(r["snapshot_id"]) for r in self.conn.execute("SELECT snapshot_id FROM file_snapshots")]

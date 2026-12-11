@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
-import pytest
 
 from hascd.storage_db import DigestDatabase, DigestNode, get_git_provenance
 
@@ -24,6 +22,7 @@ def test_storage_lineage_and_fts5(tmp_path: Path) -> None:
             git_is_dirty=0,
             language="php",
             domain_hint="Insurance claims",
+            generator_fingerprint="test-generator",
         )
         assert not complete
         assert snap_id > 0
