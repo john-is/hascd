@@ -27,7 +27,7 @@ def test_l2_forthcoming_sibling_summary_is_populated(tmp_path: Path) -> None:
     src.write_text(
         "\n".join(
             f"def workflow_step_{i}(ctx):\n    step_name = 'STEP_MARKER_{i}'\n    return f'{{step_name}}:{{ctx}}'\n"
-            for i in range(1, 11)
+            for i in range(1, 31)
         ),
         encoding="utf-8",
     )
@@ -36,16 +36,21 @@ def test_l2_forthcoming_sibling_summary_is_populated(tmp_path: Path) -> None:
     mock = MockLLMClient()
     try:
         res = run_pipeline_with_incremental_cache(str(src), db, mock, max_active_tokens=26)
-        assert res["l1_misses"] >= 7  # Ensures >= 2 batches at Level 2 (batch size 6)
+        l2_nodes = db.get_nodes_by_level(res["snapshot_id"], 2)
+        assert len(l2_nodes) >= 2, "Expected >= 2 Level 2 batches"
+        # Batch boundaries are content-defined, so look up which L1 block actually opens batch 2.
+        next_batch_first_child = db.get_children(res["snapshot_id"], "L2_B002")[0]["block_id"]
 
         l2_b001_call = next(
             h for h in mock.history if "Target Block ID: L2_B001" in h["user_prompt"]
         )
         prompt_text = l2_b001_call["user_prompt"]
-        assert "Forthcoming Sibling Summary: None" not in prompt_text, (
+        assert "Forthcoming Sibling Summary (context only, a different part of the file): None" not in prompt_text, (
             f"Forthcoming Sibling Summary was dead ('None') in L2_B001 prompt:\n{prompt_text}"
         )
-        assert "L1_B007:" in prompt_text, f"Expected next batch's L1_B007 summary in lookahead:\n{prompt_text}"
+        assert f"{next_batch_first_child}:" in prompt_text, (
+            f"Expected next batch's {next_batch_first_child} summary in lookahead:\n{prompt_text}"
+        )
     finally:
         db.close()
 
@@ -122,7 +127,7 @@ def test_openai_client_thinking_strip_alternating_roles_and_network_retry() -> N
     scripted_responses: list[tuple[int, str]] = []
 
     class _MockServerHandler(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             captured_requests.append(body)
@@ -171,8 +176,10 @@ def test_openai_client_thinking_strip_alternating_roles_and_network_retry() -> N
         scripted_responses[:] = [
             (
                 200,
-                "<think>\nLet me draft: {\"wrong_schema\": 123, broken}\n</think>\n"
-                f"```json\n{valid_json}\n```\n",
+                (
+                    "<think>\nLet me draft: {\"wrong_schema\": 123, broken}\n</think>\n"
+                    f"```json\n{valid_json}\n```\n"
+                ),
             )
         ]
         node1 = client.generate_digest_node("sys", "user prompt 1")

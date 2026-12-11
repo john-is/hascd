@@ -14,15 +14,20 @@ from typing import Any
 from hascd import __version__
 from hascd.digester_loop import (
     DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_TIMEOUT,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_URL,
+    DEFECT_LABELS,
     LLMClient,
     MockLLMClient,
     OpenAILLMClient,
     StaticOnlyLLMClient,
 )
-from hascd.incremental_sync import run_pipeline_with_incremental_cache
+from hascd.incremental_sync import (
+    NoCodeToDigestError,
+    run_pipeline_with_incremental_cache,
+)
 from hascd.language_profiles import PROFILES, get_parser_and_profile, is_supported_file
 from hascd.storage_db import AmbiguousFileError, DigestDatabase
 from hascd.symbol_indexer import extract_file_symbols
@@ -60,6 +65,14 @@ def _resolve_snapshot_or_report(db: DigestDatabase, file_arg: str) -> dict[str, 
     return snap
 
 
+def _quality_warning(flags: str | None) -> str:
+    """One-line warning for a summary whose defects survived the corrective retry ("" when it has none)."""
+    keys = [f for f in (flags or "").split(",") if f]
+    if not keys:
+        return ""
+    return "Unreliable summary: " + "; ".join(DEFECT_LABELS.get(k, k) for k in keys) + "."
+
+
 def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: str) -> None:
     """Export human-readable Markdown hierarchy report from SQLite."""
     snap = db.conn.execute("SELECT * FROM file_snapshots WHERE snapshot_id = ?", (snapshot_id,)).fetchone()
@@ -81,6 +94,8 @@ def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: st
     if root:
         lines.append("## Root Business Objective\n")
         lines.append(f"> {root['summary_intent']}\n")
+        if warning := _quality_warning(root.get("quality_flags")):
+            lines.append(f"> **Warning**: {warning}\n")
 
     lines.append("## Hierarchical Node Tree\n")
 
@@ -92,6 +107,8 @@ def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: st
             is_r = " **(ROOT)**" if node["is_root"] else ""
             lines.append(f"#### `{node['block_id']}` [Lines {node['line_start']}-{node['line_end']}]{is_r}")
             lines.append(f"- **Summary**: {node['summary_intent']}")
+            if warning := _quality_warning(node.get("quality_flags")):
+                lines.append(f"- **Warning**: {warning}")
 
             preconds = json.loads(node["preconditions_json"])
             if preconds:
@@ -129,10 +146,18 @@ def _build_llm_client(args: argparse.Namespace) -> LLMClient:
     if getattr(args, "ollama", False):
         url = args.llm_url or os.environ.get("HASCD_LLM_URL") or DEFAULT_OLLAMA_URL
         model = args.llm_model or os.environ.get("HASCD_LLM_MODEL") or DEFAULT_OLLAMA_MODEL
-        return OpenAILLMClient(base_url=url, model_name=model)
+        return OpenAILLMClient(base_url=url, model_name=model, timeout=_llm_timeout(args))
     url = args.llm_url or os.environ.get("HASCD_LLM_URL") or DEFAULT_OPENAI_URL
     model = args.llm_model or os.environ.get("HASCD_LLM_MODEL") or DEFAULT_LLM_MODEL
-    return OpenAILLMClient(base_url=url, model_name=model)
+    return OpenAILLMClient(base_url=url, model_name=model, timeout=_llm_timeout(args))
+
+
+def _llm_timeout(args: argparse.Namespace) -> int:
+    value = getattr(args, "llm_timeout", None) or os.environ.get("HASCD_LLM_TIMEOUT") or DEFAULT_LLM_TIMEOUT
+    timeout = int(value)
+    if timeout <= 0:
+        raise ValueError(f"LLM timeout must be a positive number of seconds, got {timeout}")
+    return timeout
 
 
 def _discover_target_files(target: Path, min_lines: int, override_lang: str | None) -> list[Path]:
@@ -171,6 +196,10 @@ def _print_single_digest_report(file_path: str, telemetry: dict[str, Any]) -> No
     print("-" * 70)
     print(f"Level 1 Cache    : {telemetry['l1_hits']} hits, {telemetry['l1_misses']} LLM calls")
     print(f"Higher Levels    : {telemetry['higher_hits']} hits, {telemetry['higher_misses']} LLM calls")
+    print(
+        f"Summary Retries  : {telemetry.get('summary_retries', 0)} (defective summaries regenerated); "
+        f"{telemetry.get('unreliable_summaries', 0)} still unreliable"
+    )
     print(f"Max Hierarchy    : Level {telemetry['max_level']}")
     print("-" * 70)
     print("Root Intent Summary:")
@@ -197,24 +226,67 @@ def _cmd_digest(args: argparse.Namespace) -> int:
 
     db = DigestDatabase(args.db)
     client = _build_llm_client(args)
+    failures: list[tuple[Path, BaseException]] = []
+    skipped: list[Path] = []
+    digested = 0
+    not_attempted = 0
+    resume_hint = "Every block finished so far is saved; rerun the same command to resume."
     try:
-        for fpath in files:
-            telemetry = run_pipeline_with_incremental_cache(
-                file_path=str(fpath),
-                db=db,
-                llm_client=client,
-                domain_hint=args.hint,
-                max_active_tokens=args.max_active_tokens,
-                force=args.force,
-                override_lang=args.lang,
-            )
+        for idx, fpath in enumerate(files):
+            try:
+                telemetry = run_pipeline_with_incremental_cache(
+                    file_path=str(fpath),
+                    db=db,
+                    llm_client=client,
+                    domain_hint=args.hint,
+                    max_active_tokens=args.max_active_tokens,
+                    force=args.force,
+                    override_lang=args.lang,
+                )
+            except KeyboardInterrupt:
+                print(f"\nInterrupted while digesting {fpath}. {resume_hint}", file=sys.stderr)
+                return 130
+            except NoCodeToDigestError:
+                if not target_path.is_dir():
+                    print(f"Error: no code to digest in {fpath} (only comments or blank lines).", file=sys.stderr)
+                    return 1
+                # Found by a directory walk: nothing to summarize is not a failure.
+                skipped.append(fpath)
+                print(f"Skipped {fpath}: no code to digest (only comments or blank lines).", file=sys.stderr)
+                continue
+            except Exception as exc:  # noqa: BLE001 - one bad file must not abort a directory digest
+                failures.append((fpath, exc))
+                print(f"Error digesting {fpath}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if args.fail_fast:
+                    not_attempted = len(files) - idx - 1
+                    if not_attempted:
+                        print(f"Stopping (--fail-fast); {not_attempted} file(s) not attempted.", file=sys.stderr)
+                    break
+                continue
+            digested += 1
             _print_single_digest_report(str(fpath), telemetry)
             if args.export_md and len(files) == 1:
                 export_markdown_report(db, telemetry["snapshot_id"], args.export_md)
                 print(f"Exported Markdown report to: {args.export_md}")
-        return 0
     finally:
         db.close()
+
+    if len(files) > 1 and (failures or skipped):
+        parts = [f"{len(failures)} failed"] if failures else []
+        if skipped:
+            parts.append(f"{len(skipped)} skipped (no code)")
+        if not_attempted:
+            parts.append(f"{not_attempted} not attempted")
+        print(f"\nDigested {digested} of {len(files)} file(s); {', '.join(parts)}.", file=sys.stderr)
+        for failed_path, err in failures:
+            print(f"  - {failed_path}: {type(err).__name__}: {err}", file=sys.stderr)
+    if failures:
+        # ValueErrors are input problems (unknown language, unparseable content) that recur on every run;
+        # anything else (LLM server down, invalid responses after retries) is worth retrying.
+        if any(not isinstance(err, ValueError) for _, err in failures):
+            print(f"{resume_hint} Fix the cause first (e.g. start the LLM server).", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _cmd_overview(args: argparse.Namespace) -> int:
@@ -238,6 +310,8 @@ def _cmd_overview(args: argparse.Namespace) -> int:
                 )
                 if summary:
                     print(f"    Root: {summary}")
+                if warning := _quality_warning(s.get("root_quality_flags")):
+                    print(f"    [!] {warning}")
             return 0
 
         snap = _resolve_snapshot_or_report(db, args.file)
@@ -253,6 +327,8 @@ def _cmd_overview(args: argparse.Namespace) -> int:
         print(f"Max Level  : L{max_lvl}")
         if root:
             print(f"Root [{root['block_id']} L{root['line_start']}-L{root['line_end']}]: {root['summary_intent']}")
+            if warning := _quality_warning(root.get("quality_flags")):
+                print(f"  [!] {warning}")
         else:
             print("Root       : (incomplete digest; no root node - rerun `hascd digest` to finish it)")
 
@@ -261,6 +337,8 @@ def _cmd_overview(args: argparse.Namespace) -> int:
         print(f"\nLevel {drill_lvl} Breakdown ({len(lvl_nodes)} blocks):")
         for n in lvl_nodes:
             print(f"  - {n['block_id']} [L{n['line_start']}-L{n['line_end']}]: {n['summary_intent']}")
+            if warning := _quality_warning(n.get("quality_flags")):
+                print(f"      [!] {warning}")
         return 0
     finally:
         db.close()
@@ -288,6 +366,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         print(f"File & Lines  : {snap['file_path']} [L{node['line_start']}-L{node['line_end']}]")
         print(f"Last Modified : {node['last_modified_commit']} ({node['last_modified_time']})")
         print(f"Summary       : {node['summary_intent']}")
+        if warning := _quality_warning(node.get("quality_flags")):
+            print(f"Quality       : {warning}")
 
         for label, col in (
             ("Preconditions", "preconditions_json"),
@@ -321,12 +401,15 @@ def _cmd_line(args: argparse.Namespace) -> int:
             return 1
 
         snap_id = int(snap["snapshot_id"])
-        chain = db.find_nodes_by_line(snap_id, args.line_number)
+        line_no = args.line_number
+        chain = db.find_nodes_by_line(snap_id, line_no)
         if not chain:
-            print(f"No digested blocks cover line {args.line_number} in '{snap['file_path']}'.", file=sys.stderr)
+            root = db.get_root_summary(snap_id)
+            covered = f" (the digest covers lines {root['line_start']}-{root['line_end']})" if root else ""
+            print(f"No digested blocks cover line {line_no} in '{snap['file_path']}'{covered}.", file=sys.stderr)
             return 1
 
-        print(f"Semantic Lineage for {snap['file_path']}:{args.line_number}:")
+        print(f"Semantic Lineage for {snap['file_path']}:{line_no}:")
         for n in chain:
             root_tag = " [ROOT]" if n["is_root"] else ""
             commit_short = str(n["last_modified_commit"] or "")[:10]
@@ -334,6 +417,24 @@ def _cmd_line(args: argparse.Namespace) -> int:
                 f"  [Level {n['level']}]{root_tag} {n['block_id']} (L{n['line_start']}-L{n['line_end']}, commit {commit_short}): "
                 f"{n['summary_intent']}"
             )
+            if warning := _quality_warning(n.get("quality_flags")):
+                print(f"      [!] {warning}")
+
+        # Explain chains that look incomplete or duplicated.
+        if chain[0]["level"] > 1:
+            print(
+                f"  Note: no Level 1 block contains line {line_no}; it is outside every code block "
+                f"(e.g. a blank line, comment, or file header), so only the enclosing levels are shown."
+            )
+        by_level: dict[int, list[str]] = {}
+        for n in chain:
+            by_level.setdefault(int(n["level"]), []).append(n["block_id"])
+        for level, ids in sorted(by_level.items()):
+            if len(ids) > 1:
+                print(
+                    f"  Note: line {line_no} is shared by {len(ids)} Level {level} blocks ({', '.join(ids)}): "
+                    f"one block ends and the next begins on this line."
+                )
         return 0
     finally:
         db.close()
@@ -364,6 +465,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
                 f"- {h['file_path']} :: {h['block_id']} (L{h['level']}, Lines {h['line_start']}-{h['line_end']}): "
                 f"{h['summary_intent']}"
             )
+            if warning := _quality_warning(h.get("quality_flags")):
+                print(f"    [!] {warning}")
         return 0
     finally:
         db.close()
@@ -425,9 +528,20 @@ def _add_digest_arguments(p: argparse.ArgumentParser, legacy_mode: bool = False)
     p.add_argument("--ollama", action="store_true", help=f"Use local Ollama endpoint ({DEFAULT_OLLAMA_URL})")
     p.add_argument("--llm-url", default=None, help="OpenAI-compatible chat completions URL")
     p.add_argument("--llm-model", default=None, help="LLM model name")
+    p.add_argument(
+        "--llm-timeout",
+        type=int,
+        default=None,
+        help=f"Seconds to wait for one LLM reply (default: $HASCD_LLM_TIMEOUT or {DEFAULT_LLM_TIMEOUT})",
+    )
     p.add_argument("--mock-llm", action="store_true", help="Use deterministic MockLLMClient for offline testing")
     p.add_argument("--static-only", action="store_true", help="Build static CST + symbol digest tree offline without calling an LLM")
     p.add_argument("--force", action="store_true", help="Bypass incremental cache and force full re-digestion")
+    p.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Stop at the first file that fails (default: report the error and continue with the next file)",
+    )
     p.add_argument("--export-md", help="Optional path to output Markdown hierarchy report")
 
 
@@ -482,13 +596,17 @@ def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
     # Backwards-compatibility shim for legacy flat CLI invocations: `hascd --file foo.php ...`
-    if raw_args and raw_args[0] not in SUBCOMMANDS and raw_args[0] not in ("-h", "--help", "--version"):
-        if "--file" in raw_args:
-            legacy_parser = argparse.ArgumentParser(prog="hascd", description="Hierarchical AST-Spine Code Digester (HASCD)")
-            _add_digest_arguments(legacy_parser, legacy_mode=True)
-            l_args = legacy_parser.parse_args(raw_args)
-            l_args.path = None
-            return _cmd_digest(l_args)
+    if (
+        raw_args
+        and raw_args[0] not in SUBCOMMANDS
+        and raw_args[0] not in ("-h", "--help", "--version")
+        and "--file" in raw_args
+    ):
+        legacy_parser = argparse.ArgumentParser(prog="hascd", description="Hierarchical AST-Spine Code Digester (HASCD)")
+        _add_digest_arguments(legacy_parser, legacy_mode=True)
+        l_args = legacy_parser.parse_args(raw_args)
+        l_args.path = None
+        return _cmd_digest(l_args)
 
     parser = build_arg_parser()
     args = parser.parse_args(raw_args)

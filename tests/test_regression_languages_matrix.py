@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+
 import pytest
 
 from hascd.ast_slicer import create_slice_packets, slice_cst

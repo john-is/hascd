@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
-import pytest
 
 from hascd.digester_loop import MockLLMClient
 from hascd.incremental_sync import run_pipeline_with_incremental_cache
@@ -24,7 +23,7 @@ def setup_git_repo(repo_dir: Path, filename: str, content: str, commit_msg: str)
     subprocess.run(["git", "config", "user.name", "HASCD Test Runner"], cwd=repo_dir, check=True)
     subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repo_dir, check=True)
     subprocess.run(["git", "add", filename], cwd=repo_dir, check=True)
-    r = subprocess.run(["git", "commit", "-m", commit_msg], cwd=repo_dir, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "commit", "-m", commit_msg], cwd=repo_dir, check=True, capture_output=True, text=True)
 
     # Get commit hash
     r_hash = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True)
@@ -81,7 +80,6 @@ def test_real_world_legacy_pipeline_phases_1_to_5(tmp_path: Path) -> None:
         # Verify SQLite Symbols (file_symbols table)
         sym_rows = db.conn.execute("SELECT symbol_type, symbol_name, line_start, line_end FROM file_symbols WHERE snapshot_id = ?", (snap1_id,)).fetchall()
         sym_names = [s["symbol_name"] for s in sym_rows]
-        sym_types = [s["symbol_type"] for s in sym_rows]
 
         # 1. PHP functions
         assert any("calculate_regional_tariff" in name for name in sym_names), "Expected calculate_regional_tariff function symbol"

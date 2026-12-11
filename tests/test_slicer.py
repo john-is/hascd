@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import pytest
 
 from hascd.ast_slicer import create_slice_packets, render_spine_for_slice, slice_cst
 from hascd.language_profiles import get_parser_and_profile
@@ -181,3 +180,30 @@ def test_micro_slice_coalescing_and_elseif_refinement() -> None:
     # Must NOT contain the user_role !== 'GUEST' check because this is the unauthenticated else branch
     assert "user_role !== 'GUEST'" not in guest_spine, "Spine must not include positive auth check for unauthenticated else branch"
 
+
+
+def test_tiny_non_header_fragments_merge_forward() -> None:
+    """Tiny fragments merge into the next slice even when they are not branch/def headers.
+
+    Loop headers, lone brackets and bare assignment targets are as meaningless alone as an `if` header;
+    restricting the merge to a keyword list left them as standalone slices, each costing an LLM call.
+    """
+    from hascd.ast_slicer import coalesce_slices
+
+    def mk(code: str, start: int) -> dict:
+        return {
+            "raw_code": code,
+            "start_byte": start,
+            "end_byte": start + len(code),
+            "line_start": 1,
+            "line_end": 1,
+            "ast_nodes": [],
+        }
+
+    body = "    total += compute_line_item(item, rates, discounts)\n" * 6
+    for header in ("for item in items:", "while queue:", "(", "INIT_DDL ="):
+        source = f"{header}\n{body}"
+        slices = [mk(f"{header}\n", 0), mk(body, len(header) + 1)]
+        out = coalesce_slices(slices, source.encode(), max_tokens=900)
+        assert len(out) == 1, f"{header!r} should merge into the following slice"
+        assert out[0]["raw_code"].startswith(header)

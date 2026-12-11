@@ -22,11 +22,25 @@ from typing import Any
 
 import pytest
 
-import hascd.digester_loop as digester_loop
-import hascd.incremental_sync as incremental_sync
-from hascd.ast_slicer import SlicePacket, create_slice_packets, estimate_tokens, slice_cst
-from hascd.digester_loop import PROMPT_FORMAT_VERSION, MockLLMClient, build_higher_level_prompt, build_l1_prompt
-from hascd.incremental_sync import DIGEST_ALGORITHM_VERSION, compute_generator_fingerprint
+from hascd import digester_loop, incremental_sync
+from hascd.ast_slicer import (
+    SlicePacket,
+    create_slice_packets,
+    estimate_tokens,
+    slice_cst,
+)
+from hascd.digester_loop import (
+    PROMPT_FORMAT_VERSION,
+    MockLLMClient,
+    build_higher_level_prompt,
+    build_l1_prompt,
+)
+from hascd.incremental_sync import (
+    DIGEST_ALGORITHM_VERSION,
+    compute_batch_hash,
+    compute_generator_fingerprint,
+    plan_level_batches,
+)
 from hascd.language_profiles import get_parser_and_profile
 from hascd.storage_db import DigestNode
 from hascd.symbol_indexer import extract_file_symbols
@@ -35,10 +49,18 @@ FIXTURE = Path(__file__).parent / "fixtures" / "legacy_order_spaghetti.php"
 
 EXPECTED_PROMPT_SHA: dict[str, str] = {
     "1": "e6144d81ff9f90df182d181493ad57de552d6a953217e3269a62be686c15974e",
+    # 2: context sections labelled as context, next-block preview capped, concrete values requested.
+    "2": "5ac9403732ea45ddc476d3997c5c5e548e0f393220ebf7b498b277cd74e37866",
+    # 3: L2+ prompt asks for synthesis (with example); defective summaries get one corrective retry.
+    "3": "d9b66b32ea5de36e98371260b013fccf6d4adc3c1deece6d07530b2423f7e81e",
 }
 
 EXPECTED_ALGORITHM_SHA: dict[str, str] = {
     "1": "36e38884e27db727fe32e3c40867ba3388d83ecc2309d68e34ae9ecdee3d6867",
+    # 2: scope-aligned L2 grouping + content-defined batches (sample now also covers the batch layout).
+    "2": "4f594b1de29acbdd1d8655dd7e5860d186c15c2eab6b2f05b46a8a077e70a127",
+    # 3: root content hash keyed separately from a non-root parent of the same children (sample adds batch_hash).
+    "3": "e3969bbc3e5d4d1b69c753156bb21a2fa6da3ab96f4a0bce201bcc72f8228287",
 }
 
 
@@ -133,8 +155,31 @@ class Cart { add(item: string) { switch (item) { case "a": return 1; default: re
 '''
 
 
+def _hierarchy_layout(packets: list[SlicePacket]) -> list[list[list[str]]]:
+    """Batch layout (child block ids per batch, per level) the pipeline would build above these slices."""
+    items: list[dict[str, Any]] = [
+        {"block_id": p.block_id, "content_hash": p.content_hash, "boundary_key": p.content_hash, "scope_path": p.scope_path}
+        for p in packets
+    ]
+    layout: list[list[list[str]]] = []
+    level = 2
+    while len(items) > 1:
+        batches = plan_level_batches(items, level)
+        layout.append([[c["block_id"] for c in b] for b in batches])
+        items = [
+            {
+                "block_id": f"L{level}_B{i:03d}",
+                "content_hash": hashlib.sha256("".join(c["content_hash"] for c in b).encode("utf-8")).hexdigest(),
+                "boundary_key": b[-1]["boundary_key"],
+            }
+            for i, b in enumerate(batches, start=1)
+        ]
+        level += 1
+    return layout
+
+
 def _algorithm_sample() -> dict[str, Any]:
-    """Slices, spines, content hashes and symbols for fixed inputs across languages and slice budgets."""
+    """Slices, spines, hashes, symbols and hierarchy layout for fixed inputs across languages and budgets."""
     sources = [
         ("fixture.php", FIXTURE.read_bytes()),
         ("sample.py", _PY_SAMPLE.encode("utf-8")),
@@ -155,7 +200,10 @@ def _algorithm_sample() -> dict[str, Any]:
                 [p.block_id, p.line_start, p.line_end, p.content_hash, p.spine_header, p.forthcoming_peek, p.referenced_symbols]
                 for p in packets
             ]
+            out[f"{name}:{budget}:layout"] = _hierarchy_layout(packets)
     out["estimate_tokens"] = [estimate_tokens(t) for t in ("", "a", "abcd" * 7, "ünïcødé ✓" * 5)]
+    batch = [{"content_hash": "a" * 64, "summary_intent": "Reads input."}, {"content_hash": "b" * 64, "summary_intent": "Writes output."}]
+    out["batch_hash"] = [compute_batch_hash(batch, is_root=False), compute_batch_hash(batch, is_root=True)]
     return out
 
 

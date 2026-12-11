@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -26,7 +27,10 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:7b"
 # Bump whenever the user-prompt layout or token-gate trimming logic changes in a way that alters LLM output.
 # (System prompt text is hashed automatically into the generator fingerprint.)
 # tests/test_regression_digest_versions_golden.py fails until this is bumped after such a change.
-PROMPT_FORMAT_VERSION = "1"
+PROMPT_FORMAT_VERSION = "3"  # 3: summary quality checks with one corrective retry; root has its own prompt
+
+# Local 7B-12B models on laptop hardware can need well over a minute for one long reply.
+DEFAULT_LLM_TIMEOUT = 300
 
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
@@ -69,6 +73,8 @@ class LLMClient(Protocol):
 
     Clients should also expose a `cache_identity: str` attribute naming the generator (e.g. model and
     endpoint); it is folded into the cache fingerprint. Clients without one fall back to their class name.
+    Template-based clients set `templated_summaries = True` so the pipeline does not treat their repeated
+    wording as a summary copied from a neighbouring block.
     """
 
     def generate_digest_node(
@@ -84,6 +90,7 @@ class MockLLMClient:
     """Deterministic mock LLM client for offline unit & integration testing."""
 
     cache_identity = "mock"
+    templated_summaries = True
 
     def __init__(self) -> None:
         self.call_count: int = 0
@@ -117,7 +124,7 @@ class MockLLMClient:
         if m_anchors:
             try:
                 source_anchors = json.loads(m_anchors.group(1).replace("'", '"'))
-            except Exception:
+            except json.JSONDecodeError:
                 source_anchors = []
 
         if not source_anchors:
@@ -169,6 +176,7 @@ class StaticOnlyLLMClient:
     """Zero-LLM static synthesizer extracting CST preconditions, state reads, and symbol edges offline."""
 
     cache_identity = STATIC_ONLY_GENERATOR_IDENTITY
+    templated_summaries = True
 
     def generate_digest_node(
         self,
@@ -188,7 +196,7 @@ class StaticOnlyLLMClient:
         if m_anc := re.search(r"Source Anchors:\s*(\[[^\]]+\])", user_prompt):
             try:
                 anchors = json.loads(m_anc.group(1))
-            except Exception:
+            except json.JSONDecodeError:
                 anchors = []
         if not anchors and (m_rng := re.search(r"Source Line Range:\s*(L\d+-L\d+)", user_prompt)):
             anchors = [m_rng.group(1)]
@@ -210,11 +218,12 @@ class StaticOnlyLLMClient:
                 if line.startswith("Referenced Static Symbols:"):
                     in_syms = True
                     continue
-                if line.startswith("Previous Block Summaries:"):
+                if line.startswith("Previous Block Summaries"):
                     in_syms = False
                     continue
 
-                if in_spine and "[L" in line:
+                # Fold/elision markers ("// ... [Lines 49-50 folded -> ...] ...") are not scope conditions.
+                if in_spine and "[L" in line and not line.strip().startswith("// ..."):
                     preconds.append(line.split("[L")[0].strip())
                 elif in_syms and line.startswith("- "):
                     item = line[2:].strip()
@@ -247,7 +256,7 @@ class OpenAILLMClient:
         self,
         base_url: str | None = None,
         model_name: str | None = None,
-        timeout: int = 90,
+        timeout: int = DEFAULT_LLM_TIMEOUT,
         api_key: str | None = None,
         max_attempts: int = 3,
         retry_backoff: float = 0.25,
@@ -338,6 +347,10 @@ class OpenAILLMClient:
 # Prompt Construction & Strict Token Gate Enforcement (L1 and L2+)
 # ==============================================================================
 
+# Lines of the next block shown after the active block. Enough to show how a split statement continues;
+# more invites the model to describe code that is not in the active block.
+PEEK_MAX_LINES = 4
+
 SYSTEM_PROMPT_L1 = """You are an expert static analysis engine for legacy and monolithic code.
 You analyze a single active code block in the context of its AST scope spine and static symbols.
 You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
@@ -349,11 +362,17 @@ You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
   "inputs_and_state_reads": ["superglobals, env vars, globals, db reads, or params"],
   "mutations_and_side_effects": ["db writes, echoed output, returns, state changes"],
   "cross_references": ["called functions, scripts, endpoints"],
-  "summary_intent": "Strict 1-2 sentence synthesis of CODE MECHANICS of ONLY the active block."
+  "summary_intent": "1-2 sentences on what ONLY the active block does, naming its concrete values."
 }
+Rules:
+- Describe ONLY the code between ACTIVE BLOCK START and ACTIVE BLOCK END. The AST spine, the NEXT BLOCK
+  PREVIEW and the previous block summaries are context only: never attribute their code or behavior to this block.
+- In summary_intent, name the concrete values that decide behavior: thresholds, rates, status codes,
+  string keys, endpoints and called functions.
 Do NOT include markdown fences, comments, nested objects, or lengthy <think> blocks."""
 
-SYSTEM_PROMPT_L2_PLUS = """You are an expert software architect synthesizing hierarchical business logic from operational code blocks.
+SYSTEM_PROMPT_L2_PLUS = """You are an expert software architect. You are given the summaries of consecutive child blocks of one
+source file, and you write the summary of the parent block that contains all of them.
 You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
 {
   "block_id": "string",
@@ -363,9 +382,175 @@ You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
   "inputs_and_state_reads": ["aggregated inputs and state reads"],
   "mutations_and_side_effects": ["aggregated mutations and effects"],
   "cross_references": ["aggregated external references"],
-  "summary_intent": "Strict 1-2 sentence synthesis of the operational workflow or overarching business rule."
+  "summary_intent": "1-2 sentences stating the one purpose the active child blocks serve together."
 }
+Rules:
+- Do NOT list or copy the child summaries. Work out what the children accomplish together and state that.
+  Level 2: the workflow they implement. Level 3 and above: the responsibility of this part of the file.
+- Example. Children: "Reads the cart total from the session." / "Applies a 10% discount above 100 EUR." /
+  "Writes the invoice row." Bad: "Reads the cart total, applies a discount, and writes the invoice row."
+  Good: "Checks out a cart, granting a 10% discount on orders above 100 EUR."
+- Summarize ONLY the Active Child Blocks. The Previous Batch Summary and Forthcoming Sibling Summary describe
+  OTHER parts of the file: use them only for continuity and never repeat or paraphrase them.
+- Name the key business rules with their concrete values (thresholds, statuses, endpoints).
 Do NOT include markdown fences, comments, nested objects, or lengthy <think> blocks."""
+
+
+SYSTEM_PROMPT_ROOT = """You are an expert software architect. You are given the summaries of the top-level parts of one source
+file, and you write the summary of the whole file: what it is responsible for in the system it belongs to.
+You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
+{
+  "block_id": "string",
+  "level": <level_number>,
+  "source_anchors": ["child_block_ids"],
+  "preconditions": ["conditions under which the file's behavior applies"],
+  "inputs_and_state_reads": ["the file's main inputs and state reads"],
+  "mutations_and_side_effects": ["the file's main mutations and effects"],
+  "cross_references": ["the file's main external references"],
+  "summary_intent": "1-2 sentences naming the file's single responsibility, not the steps that carry it out."
+}
+Rules:
+- Do NOT list the parts or their activities. Name the one responsibility that explains why the file exists,
+  then at most the one or two rules that matter most to it.
+- Example. Parts: "Validates the cart and applies discounts." / "Charges the card through the payment
+  gateway." / "Emails the receipt and updates stock." Bad: "Validates the cart, charges the card, and emails
+  the receipt." Good: "Implements the web shop's checkout, turning a cart into a paid, confirmed order."
+Do NOT include markdown fences, comments, nested objects, or lengthy <think> blocks."""
+
+# Plain-language meaning of each summary_defects key, shown to users for nodes whose defect survived the retry.
+DEFECT_LABELS = {
+    "copies_context": "may describe a neighbouring block",
+    "restates_children": "lists or copies its parts instead of summarizing them",
+    "echoes_prompt": "repeats the prompt's wording",
+    "names_block_id": "looks like template output, not a description",
+}
+
+
+PREV_BLOCKS_HEADER ="Previous Block Summaries (context only, describe other blocks):"
+
+
+def cap_peek(peek: str, max_lines: int = PEEK_MAX_LINES) -> str:
+    """Keep only the first lines of the next block, so the preview stays smaller than typical active blocks."""
+    lines = peek.splitlines()
+    if len(lines) <= max_lines:
+        return peek
+    return "\n".join([*lines[:max_lines], "// ... [preview truncated]"])
+
+
+def summaries_too_similar(a: str, b: str, threshold: float = 0.85) -> bool:
+    """True when a generated summary is (nearly) a copy of a context summary it was shown."""
+    a_norm, b_norm = " ".join(a.lower().split()), " ".join(b.lower().split())
+    if not a_norm or not b_norm:
+        return False
+    return difflib.SequenceMatcher(None, a_norm, b_norm).ratio() >= threshold
+
+
+# ==============================================================================
+# Summary quality checks (real models only; template clients repeat their wording by design)
+# ==============================================================================
+# Thresholds were set on qwen2.5-coder:7b digests of this repository. Summaries stitched from their children
+# take 0.58-1.00 of their text from at least two children (in wide batches each child may supply under 10%, so
+# any copied run counts as a contribution); real syntheses take 0.00-0.49. A parent may closely
+# follow ONE child when that child already describes the whole (seen at similarity ratios 0.72-0.79), so a
+# single child only counts as copied at the near-copy ratio used for neighbours (0.85; a verbatim copy is 1.00).
+# Prompt echoes share a 57-character run with the system prompt, every other summary at most 16.
+
+RESTATED_MIN_RUN = 20
+RESTATED_MAX_FRACTION = 0.5
+PROMPT_ECHO_MIN_CHARS = 30
+BLOCK_ID_RE = re.compile(r"\bL\d+_B\d{3}\b")
+
+RETRY_NOTES = {
+    "copies_context": "It described a neighbouring block. Describe only the active block(s).",
+    "restates_children": (
+        "It listed or copied the child summaries. Do not list them: state in 1-2 sentences the one purpose "
+        "they serve together."
+    ),
+    "echoes_prompt": "It repeated wording from these instructions. Describe the code in your own words.",
+    "names_block_id": (
+        "It contained block IDs or text the code produces instead of a description of the code. Describe what "
+        "the code does, without block IDs."
+    ),
+}
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def source_shares(summary: str, sources: list[str], min_run: int = RESTATED_MIN_RUN) -> list[float]:
+    """Per source, the share of the summary's characters copied from it in verbatim runs of >= min_run characters.
+
+    A character covered by runs from several sources is credited only to the source with the longest run, so
+    wording that sources share with each other is not counted twice.
+    """
+    s = _norm(summary)
+    if not s:
+        return [0.0] * len(sources)
+    best: list[tuple[int, int]] = [(0, -1)] * len(s)  # (run length, source index) per summary character
+    for idx, src in enumerate(sources):
+        matcher = difflib.SequenceMatcher(None, s, _norm(src), autojunk=False)
+        for block in matcher.get_matching_blocks():
+            if block.size >= min_run:
+                for pos in range(block.a, block.a + block.size):
+                    if block.size > best[pos][0]:
+                        best[pos] = (block.size, idx)
+    counts = [0] * len(sources)
+    for _, idx in best:
+        if idx >= 0:
+            counts[idx] += 1
+    return [c / len(s) for c in counts]
+
+
+def restated_fraction(summary: str, sources: list[str], min_run: int = RESTATED_MIN_RUN) -> float:
+    """Share of the summary's characters inside runs of >= min_run characters copied verbatim from any source."""
+    return sum(source_shares(summary, sources, min_run))
+
+
+def restates_children(summary: str, children: list[str]) -> bool:
+    """True when a parent summary is stitched together from two or more children, or nearly copies one child."""
+    shares = source_shares(summary, children)
+    stitched = sum(shares) >= RESTATED_MAX_FRACTION and sum(x > 0 for x in shares) >= 2
+    return stitched or any(summaries_too_similar(summary, c) for c in children)
+
+
+def _longest_shared_run(a: str, b: str) -> str:
+    a_norm, b_norm = _norm(a), _norm(b)
+    m = difflib.SequenceMatcher(None, a_norm, b_norm, autojunk=False).find_longest_match(0, len(a_norm), 0, len(b_norm))
+    return a_norm[m.a : m.a + m.size]
+
+
+def summary_defects(
+    summary: str,
+    *,
+    system_prompt: str,
+    context: list[str] | tuple[str, ...] = (),
+    children: list[str] | tuple[str, ...] = (),
+    source_text: str = "",
+) -> list[str]:
+    """Return the RETRY_NOTES keys of every defect found in a generated summary (empty list: no defects).
+
+    context: summaries of neighbouring blocks shown to the model; children: summaries the parent was built from;
+    source_text: what the summary describes (code at L1, child summaries above), so wording or block IDs that
+    genuinely occur there are not mistaken for prompt echoes or template output.
+    """
+    defects: list[str] = []
+    if any(summaries_too_similar(summary, t) for t in context if t):
+        defects.append("copies_context")
+    if len(children) > 1 and restates_children(summary, list(children)):
+        defects.append("restates_children")
+    echo = _longest_shared_run(summary, system_prompt)
+    if len(echo) >= PROMPT_ECHO_MIN_CHARS and echo not in _norm(source_text):
+        defects.append("echoes_prompt")
+    if any(block_id not in source_text for block_id in BLOCK_ID_RE.findall(summary)):
+        defects.append("names_block_id")
+    return defects
+
+
+def retry_note(defects: list[str]) -> str:
+    """Correction appended to the user prompt of the single retry after a defective summary."""
+    lines = "\n".join(f"- {RETRY_NOTES[d]}" for d in defects)
+    return f"\n\nYour previous answer for this block was rejected:\n{lines}\n"
 
 
 def _assemble_l1_user_prompt(
@@ -381,7 +566,7 @@ def _assemble_l1_user_prompt(
     prev_summaries: list[str],
 ) -> str:
     sym_section = "Referenced Static Symbols:\n" + ("\n".join(f"- {s}" for s in symbols) or "None")
-    prev_section = "Previous Block Summaries:\n" + ("\n".join(f"- {s}" for s in prev_summaries) or "None")
+    prev_section = PREV_BLOCKS_HEADER + "\n" + ("\n".join(f"- {s}" for s in prev_summaries) or "None")
     return (
         f"Domain Hint: {domain_hint or 'None'}\n"
         f"Target Block ID: {block_id}\n"
@@ -392,7 +577,7 @@ def _assemble_l1_user_prompt(
         f"// >>> ACTIVE BLOCK START [{block_id}: L{line_start}-L{line_end}] <<<\n"
         f"{raw_code}\n"
         f"// >>> ACTIVE BLOCK END [{block_id}] <<<\n"
-        f"// >>> FORTHCOMING EDGE PEEK <<<\n"
+        f"// >>> NEXT BLOCK PREVIEW (context only, NOT part of {block_id}) <<<\n"
         f"{forthcoming_peek}\n\n"
         f"{sym_section}\n\n"
         f"{prev_section}\n"
@@ -412,7 +597,7 @@ def enforce_token_gate(
 
     def measure() -> int:
         sym_section = "Referenced Static Symbols:\n" + ("\n".join(f"- {s}" for s in symbols) or "None")
-        prev_section = "Previous Block Summaries:\n" + ("\n".join(f"- {s}" for s in prev_sums) or "None")
+        prev_section = PREV_BLOCKS_HEADER + "\n" + ("\n".join(f"- {s}" for s in prev_sums) or "None")
         full = f"{system_prompt}\n{base_user_prompt}\n{sym_section}\n\n{prev_section}\n"
         return estimate_tokens(full)
 
@@ -430,6 +615,7 @@ def build_l1_prompt(
     domain_hint: str = "",
     previous_nodes: list[DigestNode] | None = None,
     max_tokens: int = 3000,
+    include_peek: bool = True,
 ) -> tuple[str, str]:
     """Construct strictly token-gated prompt (<= max_tokens) for Level 1 digestion."""
     prev_summaries: list[str] = []
@@ -440,7 +626,7 @@ def build_l1_prompt(
     symbols = list(packet.referenced_symbols)
     spine = packet.spine_header
     raw_code = packet.raw_code
-    peek = packet.forthcoming_peek
+    peek = cap_peek(packet.forthcoming_peek) if include_peek else "// [Omitted]"
     hint = (domain_hint or "")[:240]
 
     def current_prompt() -> str:
@@ -524,8 +710,13 @@ def build_higher_level_prompt(
     previous_summary: str = "",
     forthcoming_summary: str = "",
     max_tokens: int = 3000,
+    is_root: bool = False,
 ) -> tuple[str, str]:
-    """Construct strictly token-gated prompt (<= max_tokens) for Level 2+ synthesis."""
+    """Construct strictly token-gated prompt (<= max_tokens) for Level 2+ synthesis.
+
+    is_root selects SYSTEM_PROMPT_ROOT, which asks for the file's responsibility instead of a workflow.
+    """
+    system_prompt = SYSTEM_PROMPT_ROOT if is_root else SYSTEM_PROMPT_L2_PLUS
     hint = (domain_hint or "")[:240]
     prev_sum = previous_summary or ""
     forth_sum = forthcoming_summary or ""
@@ -556,14 +747,14 @@ def build_higher_level_prompt(
             f"Target Block ID: {target_block_id}\n"
             f"Level: {level}\n"
             f"Source Anchors: {anchors_json}\n\n"
-            f"Previous Batch Summary: {prev_sum or 'None'}\n"
-            f"Forthcoming Sibling Summary: {forth_sum or 'None'}\n\n"
+            f"Previous Batch Summary (context only, a different part of the file): {prev_sum or 'None'}\n"
+            f"Forthcoming Sibling Summary (context only, a different part of the file): {forth_sum or 'None'}\n\n"
             f"Active Child Blocks to Synthesize ({len(child_dicts)} blocks):\n"
             f"{serialized}\n"
         )
 
     def total_tokens(up: str) -> int:
-        return estimate_tokens(f"{SYSTEM_PROMPT_L2_PLUS}\n{up}")
+        return estimate_tokens(f"{system_prompt}\n{up}")
 
     user_prompt = render()
 
@@ -606,4 +797,4 @@ def build_higher_level_prompt(
                 cd["summary_intent"] = cd["summary_intent"][: new_cap - 3] + "..."
         user_prompt = render()
 
-    return SYSTEM_PROMPT_L2_PLUS, user_prompt
+    return system_prompt, user_prompt

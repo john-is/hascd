@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
-import pytest
 
 from hascd.storage_db import DigestDatabase, DigestNode, get_git_provenance
 

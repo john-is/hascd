@@ -40,10 +40,10 @@ def _epoch_and_tz_to_iso(epoch_str: str, tz_str: str) -> str:
             offset = datetime.timedelta(hours=int(m.group(2)), minutes=int(m.group(3))) * sign
             tz = datetime.timezone(offset)
         else:
-            tz = datetime.timezone.utc
+            tz = datetime.UTC
         return datetime.datetime.fromtimestamp(epoch, tz=tz).isoformat()
-    except Exception:
-        return datetime.datetime.now(datetime.timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return datetime.datetime.now(datetime.UTC).isoformat()
 
 
 def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None) -> dict[str, Any]:
@@ -51,7 +51,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
     p = Path(file_path)
     file_bytes = p.read_bytes() if p.exists() else b""
     file_sha256 = hashlib.sha256(file_bytes).hexdigest()
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    now_iso = datetime.datetime.now(datetime.UTC).isoformat()
 
     commit_hash = "UNTRACKED"
     commit_time = now_iso
@@ -64,6 +64,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         r_log = subprocess.run(
             ["git", "log", "-n", "1", "--format=%H|%cI", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -76,6 +77,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
         r_status = subprocess.run(
             ["git", "status", "--porcelain", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -91,6 +93,7 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
             r_line = subprocess.run(
                 ["git", "log", "-n", "1", "-L", f"{start_l},{end_l}:{file_name}", "--format=%H|%cI", "--no-patch"],
                 cwd=file_dir,
+                check=False,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -100,7 +103,8 @@ def get_git_provenance(file_path: str, line_range: tuple[int, int] | None = None
                 if len(line_parts) == 2:
                     last_modified_commit, last_modified_time = line_parts[0], line_parts[1]
 
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # git missing, timed out, or emitted undecodable output: keep the file-level provenance.
         last_modified_commit = commit_hash
         last_modified_time = commit_time
 
@@ -136,6 +140,7 @@ def get_line_blame_map(
         r_blame = subprocess.run(
             ["git", "blame", "--line-porcelain", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=15,
@@ -148,6 +153,7 @@ def get_line_blame_map(
         r_rev = subprocess.run(
             ["git", "log", "--format=%H", "--", file_name],
             cwd=file_dir,
+            check=False,
             capture_output=True,
             text=True,
             timeout=5,
@@ -157,7 +163,7 @@ def get_line_blame_map(
             total = len(shas)
             for idx, s_hash in enumerate(shas):
                 commit_rank[s_hash] = total - idx
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return {}
 
     raw_entries: list[tuple[int, str, int, str]] = []
@@ -300,6 +306,9 @@ CREATE TABLE IF NOT EXISTS digest_nodes (
     mutations_effects_json TEXT NOT NULL,
     cross_refs_json TEXT NOT NULL,
     summary_intent TEXT NOT NULL,
+    code_text TEXT NOT NULL DEFAULT '',
+    -- Comma-separated summary defects (digester_loop.DEFECT_LABELS keys) that survived the corrective retry.
+    quality_flags TEXT NOT NULL DEFAULT '',
     UNIQUE(snapshot_id, block_id)
 );
 
@@ -332,25 +341,26 @@ CREATE VIRTUAL TABLE IF NOT EXISTS digest_nodes_fts USING fts5(
     inputs_reads_json,
     mutations_effects_json,
     cross_refs_json,
+    code_text,
     content='digest_nodes',
     content_rowid='node_uid'
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_ai AFTER INSERT ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json);
+    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json, new.code_text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_ad AFTER DELETE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json, old.code_text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_digest_nodes_au AFTER UPDATE ON digest_nodes BEGIN
-    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json);
-    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json)
-    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json);
+    INSERT INTO digest_nodes_fts(digest_nodes_fts, rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES ('delete', old.node_uid, old.block_id, old.summary_intent, old.inputs_reads_json, old.mutations_effects_json, old.cross_refs_json, old.code_text);
+    INSERT INTO digest_nodes_fts(rowid, block_id, summary_intent, inputs_reads_json, mutations_effects_json, cross_refs_json, code_text)
+    VALUES (new.node_uid, new.block_id, new.summary_intent, new.inputs_reads_json, new.mutations_effects_json, new.cross_refs_json, new.code_text);
 END;
 """
 )
@@ -382,8 +392,39 @@ class DigestDatabase:
 
     def _init_db(self) -> None:
         self._migrate_legacy_snapshots_table()
+        rebuild_fts = self._migrate_code_text_column()
+        self._migrate_quality_flags_column()
         with self.conn:
             self.conn.executescript(INIT_DDL)
+            if rebuild_fts:
+                self.conn.execute("INSERT INTO digest_nodes_fts(digest_nodes_fts) VALUES('rebuild')")
+
+    def _migrate_code_text_column(self) -> bool:
+        """Add digest_nodes.code_text and drop the old search index so INIT_DDL recreates it with that column.
+
+        FTS5 tables cannot gain columns, so the index and its sync triggers are dropped and rebuilt from
+        digest_nodes. Returns True when the caller must rebuild the index after recreating it.
+        """
+        node_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(digest_nodes)").fetchall()}
+        if not node_cols:
+            return False
+        fts_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(digest_nodes_fts)").fetchall()}
+        if "code_text" in node_cols and (not fts_cols or "code_text" in fts_cols):
+            return False
+        with self.conn:
+            if "code_text" not in node_cols:
+                self.conn.execute("ALTER TABLE digest_nodes ADD COLUMN code_text TEXT NOT NULL DEFAULT ''")
+            for trigger in ("trg_digest_nodes_ai", "trg_digest_nodes_ad", "trg_digest_nodes_au"):
+                self.conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+            self.conn.execute("DROP TABLE IF EXISTS digest_nodes_fts")
+        return True
+
+    def _migrate_quality_flags_column(self) -> None:
+        """Add digest_nodes.quality_flags to databases created before it existed (existing nodes: no flags)."""
+        node_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(digest_nodes)").fetchall()}
+        if node_cols and "quality_flags" not in node_cols:
+            with self.conn:
+                self.conn.execute("ALTER TABLE digest_nodes ADD COLUMN quality_flags TEXT NOT NULL DEFAULT ''")
 
     def _migrate_legacy_snapshots_table(self) -> None:
         """Rebuild a pre-fingerprint file_snapshots table in place, preserving all rows and child data.
@@ -454,7 +495,7 @@ COMMIT;
         """
         if not generator_fingerprint:
             raise ValueError("generator_fingerprint must be a non-empty string")
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        now_iso = datetime.datetime.now(datetime.UTC).isoformat()
         with self.conn:
             row = self.conn.execute(
                 """
@@ -605,7 +646,8 @@ COMMIT;
             SELECT s.*,
                    COUNT(d.node_uid) AS node_count,
                    COALESCE(MAX(d.level), 0) AS max_level,
-                   MAX(CASE WHEN d.is_root = 1 THEN d.summary_intent ELSE NULL END) AS root_summary
+                   MAX(CASE WHEN d.is_root = 1 THEN d.summary_intent ELSE NULL END) AS root_summary,
+                   MAX(CASE WHEN d.is_root = 1 THEN d.quality_flags ELSE NULL END) AS root_quality_flags
             FROM file_snapshots s
             LEFT JOIN digest_nodes d ON s.snapshot_id = d.snapshot_id
             WHERE s.snapshot_id IN (SELECT value FROM json_each(?))
@@ -675,8 +717,15 @@ COMMIT;
         last_commit: str = "",
         last_time: str = "",
         is_root: bool = False,
+        code_text: str = "",
+        quality_flags: list[str] | tuple[str, ...] = (),
     ) -> int:
-        """Persist or update a DigestNode (keeping FTS5 strictly synchronized) and its lineage edges."""
+        """Persist or update a DigestNode (keeping FTS5 strictly synchronized) and its lineage edges.
+
+        `code_text` is the source of a Level 1 slice. It is full-text indexed so searches also find literal
+        names in the code (status codes, keys, comments) that the summary does not mention.
+        `quality_flags` are the summary defects that survived the corrective retry, shown to users as warnings.
+        """
         with self.conn:
             if is_root:
                 # Ensure only one root flag exists per snapshot upon re-digestion
@@ -691,8 +740,8 @@ COMMIT;
                     snapshot_id, block_id, level, is_root, line_start, line_end,
                     last_modified_commit, last_modified_time, content_hash,
                     preconditions_json, inputs_reads_json, mutations_effects_json,
-                    cross_refs_json, summary_intent
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cross_refs_json, summary_intent, code_text, quality_flags
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(snapshot_id, block_id) DO UPDATE SET
                     level = excluded.level,
                     is_root = excluded.is_root,
@@ -705,7 +754,9 @@ COMMIT;
                     inputs_reads_json = excluded.inputs_reads_json,
                     mutations_effects_json = excluded.mutations_effects_json,
                     cross_refs_json = excluded.cross_refs_json,
-                    summary_intent = excluded.summary_intent
+                    summary_intent = excluded.summary_intent,
+                    code_text = excluded.code_text,
+                    quality_flags = excluded.quality_flags
                 """,
                 (
                     snapshot_id,
@@ -722,6 +773,8 @@ COMMIT;
                     json.dumps(node.mutations_and_side_effects),
                     json.dumps(node.cross_references),
                     node.summary_intent,
+                    code_text,
+                    ",".join(quality_flags),
                 ),
             )
 
@@ -875,6 +928,13 @@ COMMIT;
             (snapshot_id, level),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def count_unreliable_nodes(self, snapshot_id: int) -> int:
+        """Number of nodes whose summary defects survived the corrective retry."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM digest_nodes WHERE snapshot_id = ? AND quality_flags != ''", (snapshot_id,)
+        ).fetchone()
+        return int(row["n"])
 
     def get_all_nodes(self, snapshot_id: int) -> list[dict[str, Any]]:
         """Fetch all digest nodes ordered by level descending and line_start ascending."""

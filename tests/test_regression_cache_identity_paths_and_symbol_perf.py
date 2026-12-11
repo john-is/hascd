@@ -15,11 +15,22 @@ from typing import Any
 import pytest
 
 from hascd.digester_loop import MockLLMClient, OpenAILLMClient, StaticOnlyLLMClient
-from hascd.incremental_sync import compute_generator_fingerprint, run_pipeline_with_incremental_cache
+from hascd.incremental_sync import (
+    compute_generator_fingerprint,
+    run_pipeline_with_incremental_cache,
+)
 from hascd.language_profiles import get_parser_and_profile
 from hascd.main import main
-from hascd.storage_db import LEGACY_GENERATOR_FINGERPRINT, AmbiguousFileError, DigestDatabase
-from hascd.symbol_indexer import _extract_name_from_signature, extract_file_symbols, match_symbols_for_slice
+from hascd.storage_db import (
+    LEGACY_GENERATOR_FINGERPRINT,
+    AmbiguousFileError,
+    DigestDatabase,
+)
+from hascd.symbol_indexer import (
+    _extract_name_from_signature,
+    extract_file_symbols,
+    match_symbols_for_slice,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "legacy_order_spaghetti.php"
 

@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import hashlib
 import re
+from bisect import bisect_left
+from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import tree_sitter
 import tree_sitter_javascript
 
-from hascd.language_profiles import LanguageProfile, PROFILES
+from hascd.language_profiles import PROFILES, LanguageProfile
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -33,6 +36,9 @@ class SlicePacket:
     content_hash: str             # SHA-256 of (line-stripped spine_header + normalized raw_code)
     last_modified_commit: str     # Git commit SHA that last touched [line_start..line_end]
     last_modified_time: str       # ISO-8601 timestamp of last_modified_commit
+    # Spine ancestors (outermost first) as "type@byte" keys; groups slices by function/class/branch when
+    # building Level 2. Only meaningful within one file version; never part of the content hash.
+    scope_path: tuple[str, ...] = ()
 
 
 _SCRIPT_BLOCK_BYTES_RE = re.compile(rb"(<script\b[^>]*>)([\s\S]*?)(</script>)", re.IGNORECASE)
@@ -63,17 +69,56 @@ def _mask_php_preserving_bytes_and_lines(raw_bytes: bytes) -> bytes:
     return _PHP_TAG_SPAN_BYTES_RE.sub(_repl, raw_bytes)
 
 
+@lru_cache(maxsize=8)
+def _newline_offsets(source_bytes: bytes) -> list[int]:
+    """Byte offsets of every newline in source_bytes (cached per source; bytes cache their own hash)."""
+    return [m.start() for m in re.finditer(rb"\n", source_bytes)]
+
+
+def _newlines_before(source_bytes: bytes, byte_offset: int) -> int:
+    """Number of newlines in source_bytes[:byte_offset], in O(log n) instead of O(byte_offset)."""
+    return bisect_left(_newline_offsets(source_bytes), byte_offset)
+
+
+class ParentIndex:
+    """O(1) parent lookup for one tree-sitter tree.
+
+    tree-sitter nodes store no parent pointer: `Node.parent` re-descends from the root, costing O(depth)
+    per call and O(depth^2) to walk all ancestors. On deeply nested legacy code (thousands of levels)
+    that dominates runtime, so the parent map is built once per tree, lazily, in a single pass.
+    """
+
+    def __init__(self, root: Node) -> None:
+        self._root = root
+        self._parents: dict[int, Node] | None = None
+        # Per language profile: node.id -> linked list (ancestor, tail) of the spine ancestors strictly
+        # above that node, or None. Tails are shared, so memory stays O(nodes) even for deep chains.
+        self.ancestor_chains: dict[str, dict[int, tuple[Node, Any] | None]] = {}
+
+    def parent(self, node: Node) -> Node | None:
+        if self._parents is None:
+            parents: dict[int, Node] = {}
+            stack = [self._root]
+            while stack:
+                n = stack.pop()
+                for child in n.children:
+                    parents[child.id] = n
+                    stack.append(child)
+            self._parents = parents
+        return self._parents.get(node.id)
+
+
 def _make_slice_dict(
     source_bytes: bytes,
     nodes: list[Node],
     start_byte: int,
     end_byte: int,
-    sub_context: tuple[list[Node], int, LanguageProfile] | None = None,
+    sub_context: tuple[list[Node], int, LanguageProfile, ParentIndex | None] | None = None,
 ) -> dict[str, Any]:
     """Construct a slice dictionary with exact 1-based line numbers derived from UTF-8 byte offsets."""
     raw = source_bytes[start_byte:end_byte].decode("utf-8", errors="replace")
-    line_start = source_bytes[:start_byte].count(b"\n") + 1
-    line_end = source_bytes[:end_byte].count(b"\n") + 1
+    line_start = _newlines_before(source_bytes, start_byte) + 1
+    line_end = _newlines_before(source_bytes, end_byte) + 1
     if end_byte > start_byte and source_bytes[end_byte - 1 : end_byte] == b"\n":
         line_end = max(line_start, line_end - 1)
     d: dict[str, Any] = {
@@ -178,7 +223,7 @@ def _collect_raw_slices(
                             [outer_anchor],
                             abs_start,
                             abs_end,
-                            sub_context=(js_sl["ast_nodes"], js_abs_base, js_profile),
+                            sub_context=(js_sl["ast_nodes"], js_abs_base, js_profile, js_sl.get("parent_index")),
                         )
                     )
             else:
@@ -251,7 +296,13 @@ def _collect_raw_slices(
             i += 1
         return grouped
 
-    def process_group(node_list: list[Node]) -> None:
+    def process_group(node_list: list[Node]) -> Iterator[Node]:
+        """Bucket sibling nodes into slices; yield each oversized node that must be descended into.
+
+        A generator so the driver below can descend iteratively (deeply nested legacy code, e.g. thousands of
+        chained string concatenations, would exceed Python's recursion limit) while keeping the exact slice
+        emission order of a depth-first recursive walk.
+        """
         bucket: list[Node] = []
         bucket_tokens = 0
         bucket_start = 0
@@ -276,9 +327,9 @@ def _collect_raw_slices(
                     if not split_php_html_and_scripts(item_nodes, span_start, span_end):
                         for sub_n in item_nodes:
                             if sub_n.type not in ("php_tag", "comment"):
-                                descend_node(sub_n)
+                                yield sub_n
                 else:
-                    descend_node(item_nodes[0])
+                    yield item_nodes[0]
             else:
                 if bucket and (bucket_tokens + tokens > max_tokens):
                     slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
@@ -294,23 +345,39 @@ def _collect_raw_slices(
         if bucket:
             slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
 
-    def descend_node(node: Node) -> None:
-        raw_b = source_bytes[node.start_byte : node.end_byte]
+    parent_index = ParentIndex(root_node)
 
-        if profile.name == "php" and node.type in ("text", "inline_html", "text_interpolation") and b"<script" in raw_b.lower():
-            if split_php_html_and_scripts([node], node.start_byte, node.end_byte):
-                return
+    if not root_node.children:
+        slices.append(_make_slice_dict(source_bytes, [root_node], root_node.start_byte, root_node.end_byte))
+        for sl in slices:
+            sl.setdefault("parent_index", parent_index)
+        return slices
+
+    # Iterative depth-first driver: each frame is a process_group generator; descending into an oversized
+    # node pushes a new frame, and the parent frame resumes exactly where it left off once that finishes.
+    frames: list[Iterator[Node]] = [process_group(list(root_node.children))]
+    while frames:
+        node = next(frames[-1], None)
+        if node is None:
+            frames.pop()
+            continue
+
+        raw_b = source_bytes[node.start_byte : node.end_byte]
+        if (
+            profile.name == "php"
+            and node.type in ("text", "inline_html", "text_interpolation")
+            and b"<script" in raw_b.lower()
+            and split_php_html_and_scripts([node], node.start_byte, node.end_byte)
+        ):
+            continue
 
         if node.children:
-            process_group(list(node.children))
+            frames.append(process_group(list(node.children)))
         else:
             slices.append(_make_slice_dict(source_bytes, [node], node.start_byte, node.end_byte))
 
-    if root_node.children:
-        process_group(list(root_node.children))
-    else:
-        slices.append(_make_slice_dict(source_bytes, [root_node], root_node.start_byte, root_node.end_byte))
-
+    for sl in slices:
+        sl.setdefault("parent_index", parent_index)
     return slices
 
 
@@ -366,16 +433,10 @@ def coalesce_slices(
         curr_tokens = estimate_tokens(curr["raw_code"])
         txt = curr["raw_code"].strip()
 
-        is_micro_header = (
-            curr_tokens < 30
-            and len(txt.splitlines()) <= 2
-            and (
-                txt.startswith(("if", "elif", "else", "def ", "async def ", "class ", "@", "try", "except", "finally", "function "))
-                or txt.startswith("{")
-                or txt == "{"
-                or len(txt.splitlines()) <= 2
-            )
-        )
+        # Any fragment this small merges forward, not just recognised branch/def headers: loop headers
+        # (`for x in xs:`), lone brackets, and assignment targets split from their value (`X =`) are just as
+        # meaningless on their own, and each standalone slice would cost an LLM call.
+        is_micro_header = curr_tokens < 30 and len(txt.splitlines()) <= 2
 
         if is_micro_header and i + 1 < len(merged):
             nxt = merged[i + 1]
@@ -431,32 +492,65 @@ def _is_suppressed_ancestor(curr: Node, prev_child: Node) -> bool:
             return True
 
     # 5. try_statement when traversal came up from an exception handler / finally / else clause
-    if curr.type == "try_statement" and prev_child.type in (
+    return curr.type == "try_statement" and prev_child.type in (
         "catch_clause",
         "except_clause",
         "finally_clause",
         "else_clause",
-    ):
-        return True
-
-    return False
+    )
 
 
-def _collect_ancestors(start_node: Node | None, profile: LanguageProfile) -> list[Node]:
-    """Walk parent pointers upward from start_node, filtering out unsatisfied alternative branches."""
+def _collect_ancestors(
+    start_node: Node | None,
+    profile: LanguageProfile,
+    parent_index: ParentIndex | None = None,
+) -> list[Node]:
+    """Walk parent pointers upward from start_node, filtering out unsatisfied alternative branches.
+
+    Pass the tree's ParentIndex whenever available; without it each step costs O(depth).
+    """
     if start_node is None:
         return []
 
-    ancestors: list[Node] = []
-    curr = start_node.parent
-    prev_child = start_node
-    while curr is not None:
-        if curr.type in profile.scope_roots or curr.type in profile.branch_nodes:
-            if not _is_suppressed_ancestor(curr, prev_child):
-                ancestors.append(curr)
-        prev_child = curr
-        curr = curr.parent
+    def is_spine_ancestor(curr: Node, prev_child: Node) -> bool:
+        return (curr.type in profile.scope_roots or curr.type in profile.branch_nodes) and not _is_suppressed_ancestor(
+            curr, prev_child
+        )
 
+    ancestors: list[Node] = []
+    if parent_index is None:
+        curr = start_node.parent
+        prev_child = start_node
+        while curr is not None:
+            if is_spine_ancestor(curr, prev_child):
+                ancestors.append(curr)
+            prev_child = curr
+            curr = curr.parent
+        ancestors.reverse()
+        return ancestors
+
+    # Memoized walk: slices share most of their ancestor chain, so only climb to the first node whose
+    # chain is already known, then fill in the chains for the nodes visited on the way back down.
+    memo = parent_index.ancestor_chains.setdefault(profile.name, {})
+    path: list[Node] = []
+    node = start_node
+    while node.id not in memo:
+        parent = parent_index.parent(node)
+        if parent is None:
+            memo[node.id] = None
+            break
+        path.append(node)
+        node = parent
+    for child in reversed(path):
+        parent = parent_index.parent(child)
+        assert parent is not None
+        tail = memo[parent.id]
+        memo[child.id] = (parent, tail) if is_spine_ancestor(parent, child) else tail
+
+    chain = memo[start_node.id]
+    while chain is not None:
+        ancestors.append(chain[0])
+        chain = chain[1]
     ancestors.reverse()
     return ancestors
 
@@ -485,7 +579,7 @@ def _format_ancestor_header(
     Returns (formatted_header, 1_based_start_line).
     """
     abs_start_byte = base_byte_offset + anc.start_byte
-    start_row = source_bytes[:abs_start_byte].count(b"\n")
+    start_row = _newlines_before(source_bytes, abs_start_byte)
     first_line = source_lines[start_row] if start_row < len(source_lines) else ""
     indent_len = len(first_line) - len(first_line.lstrip())
     indent = first_line[:indent_len]
@@ -493,7 +587,7 @@ def _format_ancestor_header(
     body_node = _find_body_node(anc, profile)
     if body_node is not None:
         abs_body_start = base_byte_offset + body_node.start_byte
-        body_start_row = source_bytes[:abs_body_start].count(b"\n")
+        body_start_row = _newlines_before(source_bytes, abs_body_start)
         if body_start_row > start_row:
             raw_hdr = source_bytes[abs_start_byte:abs_body_start].decode("utf-8", errors="replace")
             # Collapse multi-line header whitespace while preserving leading indentation
@@ -521,7 +615,7 @@ def render_spine_for_slice(
     # 1. Collect primary language ancestors
     ast_nodes: list[Node] = target_slice.get("ast_nodes", [])
     first_node = ast_nodes[0] if ast_nodes else None
-    outer_ancestors = _collect_ancestors(first_node, profile)
+    outer_ancestors = _collect_ancestors(first_node, profile, target_slice.get("parent_index"))
 
     rendered_headers: list[str] = []
     header_lines: list[int] = []
@@ -535,9 +629,10 @@ def render_spine_for_slice(
     #    append inner sub-language ancestors mapped to outer file byte & line coordinates.
     sub_ctx = target_slice.get("sub_context")
     if sub_ctx is not None:
-        sub_nodes, sub_base_byte, sub_profile = sub_ctx
+        sub_nodes, sub_base_byte, sub_profile = sub_ctx[:3]
+        sub_parent_index = sub_ctx[3] if len(sub_ctx) > 3 else None
         sub_first = sub_nodes[0] if sub_nodes else None
-        for sub_anc in _collect_ancestors(sub_first, sub_profile):
+        for sub_anc in _collect_ancestors(sub_first, sub_profile, sub_parent_index):
             hdr, l_no = _format_ancestor_header(sub_anc, sub_base_byte, source_bytes, source_lines, sub_profile)
             if not header_lines or header_lines[-1] != l_no:
                 rendered_headers.append(hdr)
@@ -607,6 +702,26 @@ def render_spine_for_slice(
     return assembled_window
 
 
+def slice_scope_path(target_slice: dict[str, Any], profile: LanguageProfile) -> tuple[str, ...]:
+    """Spine ancestors of a slice (outermost first, including embedded <script> scopes) as stable keys."""
+    ast_nodes: list[Node] = target_slice.get("ast_nodes", [])
+    first_node = ast_nodes[0] if ast_nodes else None
+    keys = [
+        f"{anc.type}@{anc.start_byte}"
+        for anc in _collect_ancestors(first_node, profile, target_slice.get("parent_index"))
+    ]
+    sub_ctx = target_slice.get("sub_context")
+    if sub_ctx is not None:
+        sub_nodes, sub_base_byte, sub_profile = sub_ctx[:3]
+        sub_parent_index = sub_ctx[3] if len(sub_ctx) > 3 else None
+        sub_first = sub_nodes[0] if sub_nodes else None
+        keys.extend(
+            f"{anc.type}@{sub_base_byte + anc.start_byte}"
+            for anc in _collect_ancestors(sub_first, sub_profile, sub_parent_index)
+        )
+    return tuple(keys)
+
+
 def create_slice_packets(
     slices: list[dict[str, Any]],
     source_bytes: bytes,
@@ -670,6 +785,7 @@ def create_slice_packets(
                 content_hash=c_hash,
                 last_modified_commit=slice_commit,
                 last_modified_time=slice_time,
+                scope_path=slice_scope_path(s, profile),
             )
         )
 

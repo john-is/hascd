@@ -157,7 +157,7 @@ def test_idempotent_reruns_preserve_symbol_count_and_true_max_level(tmp_path: Pa
                 "import os",
                 *[
                     f"def step_{i}(val):\n    cfg = os.environ.get('STEP_{i}')\n    return str(val) + str(cfg)\n"
-                    for i in range(1, 9)
+                    for i in range(1, 31)
                 ],
             ]
         ),
@@ -169,10 +169,10 @@ def test_idempotent_reruns_preserve_symbol_count_and_true_max_level(tmp_path: Pa
         r1 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)
         snap_id = r1["snapshot_id"]
         true_max_lvl = r1["max_level"]
-        assert true_max_lvl >= 3, f"Expected >= 3 hierarchy levels for 8 slices, got {true_max_lvl}"
+        assert true_max_lvl >= 3, f"Expected >= 3 hierarchy levels for 30 slices, got {true_max_lvl}"
 
         sym_count_1 = len(db.get_file_symbols(snap_id))
-        assert sym_count_1 >= 16  # 8 functions + 8 os.environ reads
+        assert sym_count_1 >= 60  # 30 functions + 30 os.environ reads
 
         # Run 2 & Run 3: exact cache hit path (`already_complete and not force`)
         r2 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)

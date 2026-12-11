@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterator
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import tree_sitter
 import tree_sitter_javascript
 
-from hascd.language_profiles import LanguageProfile, PROFILES
+from hascd.language_profiles import PROFILES, LanguageProfile
 
 if TYPE_CHECKING:
     from tree_sitter import Node
@@ -195,6 +196,15 @@ def _extract_scope_symbol(
     }
 
 
+def _iter_preorder(root: Node) -> Iterator[Node]:
+    """Yield CST nodes in pre-order without recursion (deeply nested legacy code exceeds Python's stack)."""
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
+
+
 def extract_file_symbols(
     source_bytes: bytes,
     root_node: Node,
@@ -206,16 +216,11 @@ def extract_file_symbols(
     source_lines = source_text.splitlines()
 
     # 1. CST traversal for scope roots
-    def visit(node: Node) -> None:
+    for node in _iter_preorder(root_node):
         if node.type in profile.scope_roots:
             sym = _extract_scope_symbol(node, source_bytes, source_lines, profile)
             if sym is not None:
                 symbols.append(sym)
-
-        for child in node.children:
-            visit(child)
-
-    visit(root_node)
 
     # 2. State pattern matching across source
     seen_state: set[tuple[str, int]] = set()
@@ -254,7 +259,7 @@ def extract_file_symbols(
             sanitized_js_text = sanitized_js_bytes.decode("utf-8", errors="replace")
             js_lines = sanitized_js_text.splitlines()
 
-            def visit_js(js_node: Node) -> None:
+            for js_node in _iter_preorder(js_tree.root_node):
                 if js_node.type in js_profile.scope_roots:
                     js_sym = _extract_scope_symbol(js_node, sanitized_js_bytes, js_lines, js_profile)
                     if js_sym is not None:
@@ -265,10 +270,6 @@ def extract_file_symbols(
                             "line_start": js_start_line + js_sym["line_start"] - 1,
                             "line_end": js_start_line + js_sym["line_end"] - 1,
                         })
-                for jc in js_node.children:
-                    visit_js(jc)
-
-            visit_js(js_tree.root_node)
 
             # Extract AJAX endpoints and calls (fetch, $.ajax url, $.post/get, axios)
             for ajax_m in re.finditer(

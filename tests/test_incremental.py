@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import pytest
 
 from hascd.digester_loop import MockLLMClient
 from hascd.incremental_sync import run_pipeline_with_incremental_cache
