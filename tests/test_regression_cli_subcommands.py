@@ -102,7 +102,7 @@ def test_cli_all_subcommands_end_to_end(tmp_path: Path, capsys: pytest.CaptureFi
     rc = main(["search", "ORDER_STAGE_1_FLAG", "--db", str(db_file)])
     assert rc == 0
     out_search = capsys.readouterr().out
-    assert "FTS5 Matches" in out_search
+    assert "Hybrid (FTS5 + vector) Matches" in out_search
     assert "order_engine.py" in out_search
 
     # 7. `--static-only` digestion mode works completely offline without MockLLM or live server

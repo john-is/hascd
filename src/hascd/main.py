@@ -24,6 +24,19 @@ from hascd.digester_loop import (
     OpenAILLMClient,
     StaticOnlyLLMClient,
 )
+from hascd.embeddings import (
+    DEFAULT_EMBED_MODEL,
+    DEFAULT_EMBED_URL,
+    MOCK_EMBED_MODEL,
+    EmbeddingClient,
+    EmbeddingError,
+    build_embedding_client,
+    embed_snapshots,
+    embedding_coverage,
+    reciprocal_rank_fusion,
+    referenced_embedding_hashes,
+    vector_search,
+)
 from hascd.incremental_sync import (
     NoCodeToDigestError,
     run_pipeline_with_incremental_cache,
@@ -38,7 +51,10 @@ DB_HELP = "Path to SQLite database"
 FILE_HELP = "Target file path"
 # Directory digests skip files shorter than this unless --min-lines says otherwise.
 DEFAULT_DIR_MIN_LINES = 300
-SUBCOMMANDS = {"digest", "overview", "inspect", "line", "search", "symbols"}
+SUBCOMMANDS = {"digest", "overview", "inspect", "line", "search", "symbols", "embed"}
+EMBED_URL_HELP = f"Ollama /api/embed URL (default: $HASCD_EMBED_URL or {DEFAULT_EMBED_URL})"
+# Each search fetches this many times --limit candidates per method before fusing them.
+HYBRID_CANDIDATE_FACTOR = 4
 
 
 def _resolve_default_db() -> str:
@@ -211,6 +227,51 @@ def _print_single_digest_report(file_path: str, telemetry: dict[str, Any]) -> No
     print("=" * 70)
 
 
+def _configured_embedding() -> tuple[str, int]:
+    """Embedding model and size for a database that has none recorded yet (env, else the defaults)."""
+    model = os.environ.get("HASCD_EMBED_MODEL") or DEFAULT_EMBED_MODEL
+    dims = int(os.environ.get("HASCD_EMBED_DIMS") or 0)
+    if dims < 0:
+        raise ValueError(f"embedding dimensions must be 0 (model default) or positive, got {dims}")
+    return model, dims
+
+
+def _digest_embedder(args: argparse.Namespace, db: DigestDatabase) -> EmbeddingClient | None:
+    """Embedder for the vectors written after each digested file; None when embedding is off for this run.
+
+    The database's recorded model wins over the environment so one database never mixes models;
+    `hascd embed --model` is the way to switch.
+    """
+    if args.no_embed or args.static_only:
+        return None
+    settings = db.get_embedding_settings()
+    if settings is not None:
+        model, dims = settings
+    elif args.mock_llm:
+        model, dims = MOCK_EMBED_MODEL, 0
+    else:
+        model, dims = _configured_embedding()
+    return build_embedding_client(model, dims, url=args.embed_url)
+
+
+def _embed_digested_file(db: DigestDatabase, embedder: EmbeddingClient, snapshot_id: int) -> bool:
+    """Embed one digested file's summaries. Returns False (after a warning) when the embedder failed."""
+    try:
+        added = embed_snapshots(db, embedder, [snapshot_id])
+    except EmbeddingError as err:
+        print(
+            f"Warning: summaries were saved but not embedded: {err}\n"
+            "Vector search skips them until you run `hascd embed`. Embedding is off for the rest of this run.",
+            file=sys.stderr,
+        )
+        return False
+    if db.get_embedding_settings() is None:
+        db.set_embedding_settings(embedder.model_name, embedder.dims)
+    size = f", {embedder.dims} dims" if embedder.dims else ""
+    print(f"Embeddings       : {added} new vector(s) ({embedder.model_name}{size})")
+    return True
+
+
 def _cmd_digest(args: argparse.Namespace) -> int:
     target_str = args.path or args.file
     if not target_str:
@@ -235,6 +296,7 @@ def _cmd_digest(args: argparse.Namespace) -> int:
 
     db = DigestDatabase(args.db)
     client = _build_llm_client(args)
+    embedder = _digest_embedder(args, db)
     failures: list[tuple[Path, BaseException]] = []
     skipped: list[Path] = []
     digested = 0
@@ -274,6 +336,12 @@ def _cmd_digest(args: argparse.Namespace) -> int:
                 continue
             digested += 1
             _print_single_digest_report(str(fpath), telemetry)
+            try:
+                if embedder is not None and not _embed_digested_file(db, embedder, telemetry["snapshot_id"]):
+                    embedder = None
+            except KeyboardInterrupt:
+                print(f"\nInterrupted while embedding {fpath}. Run `hascd embed` to finish.", file=sys.stderr)
+                return 130
             if args.export_md and len(files) == 1:
                 export_markdown_report(db, telemetry["snapshot_id"], args.export_md)
                 print(f"Exported Markdown report to: {args.export_md}")
@@ -449,6 +517,36 @@ def _cmd_line(args: argparse.Namespace) -> int:
         db.close()
 
 
+def _search_vectors(
+    db: DigestDatabase, args: argparse.Namespace, snapshot_ids: list[int], limit: int
+) -> tuple[list[dict[str, Any]], str]:
+    """Vector hits for args.query with the database's embedding model, or ([], reason) when unavailable."""
+    settings = db.get_embedding_settings()
+    if settings is None:
+        return [], "this database has no embeddings yet; run `hascd embed` to create them"
+    model, dims = settings
+    embedder = build_embedding_client(model, dims, url=args.embed_url)
+    try:
+        hits = vector_search(db, embedder, args.query, snapshot_ids, limit)
+    except EmbeddingError as err:
+        return [], str(err)
+    embedded, total = embedding_coverage(db, model, dims, snapshot_ids)
+    if embedded < total:
+        print(
+            f"Note: {total - embedded} of {total} blocks are not fully embedded with {model} yet, so vector "
+            "search may miss them; run `hascd embed`.",
+            file=sys.stderr,
+        )
+    return hits, ""
+
+
+def _hit_source(hit: dict[str, Any], fts_uids: set[int]) -> str:
+    parts = ["text"] if int(hit["node_uid"]) in fts_uids else []
+    if "similarity" in hit:
+        parts.append(f"{hit.get('match', 'summary')} {hit['similarity']:.2f}")
+    return " + ".join(parts)
+
+
 def _cmd_search(args: argparse.Namespace) -> int:
     if not os.path.isfile(args.db):
         print(f"No digest database found at '{args.db}'.", file=sys.stderr)
@@ -463,19 +561,83 @@ def _cmd_search(args: argparse.Namespace) -> int:
                 return 1
             snap_id = int(snap["snapshot_id"])
 
-        hits = db.search_global_fts(args.query, snapshot_id=snap_id, limit=args.limit)
+        mode = args.mode
+        pool = args.limit if mode == "fts" else args.limit * HYBRID_CANDIDATE_FACTOR
+        fts_hits = [] if mode == "vector" else db.search_global_fts(args.query, snapshot_id=snap_id, limit=pool)
+        vec_hits: list[dict[str, Any]] = []
+        if mode != "fts":
+            snapshot_ids = [snap_id] if snap_id is not None else db.preferred_snapshot_ids()
+            vec_hits, problem = _search_vectors(db, args, snapshot_ids, pool)
+            if problem and mode == "vector":
+                print(f"Error: vector search unavailable: {problem}", file=sys.stderr)
+                return 1
+            if problem:
+                print(f"Note: vector search unavailable ({problem}); showing full-text matches only.", file=sys.stderr)
+                mode = "fts"
+
+        if mode == "hybrid":
+            hits = reciprocal_rank_fusion([fts_hits, vec_hits], limit=args.limit)
+        else:
+            hits = (fts_hits or vec_hits)[: args.limit]
         if not hits:
             print(f"No matches found for query: {args.query!r}")
             return 0
 
-        print(f"FTS5 Matches ({len(hits)}):")
+        fts_uids = {int(h["node_uid"]) for h in fts_hits}
+        label = {"fts": "FTS5", "vector": "Vector", "hybrid": "Hybrid (FTS5 + vector)"}[mode]
+        print(f"{label} Matches ({len(hits)}):")
         for h in hits:
+            source = f" [{_hit_source(h, fts_uids)}]" if mode != "fts" else ""
             print(
-                f"- {h['file_path']} :: {h['block_id']} (L{h['level']}, Lines {h['line_start']}-{h['line_end']}): "
-                f"{h['summary_intent']}"
+                f"- {h['file_path']} :: {h['block_id']} (L{h['level']}, Lines {h['line_start']}-{h['line_end']})"
+                f"{source}: {h['summary_intent']}"
             )
             if warning := _quality_warning(h.get("quality_flags")):
                 print(f"    [!] {warning}")
+        return 0
+    finally:
+        db.close()
+
+
+def _cmd_embed(args: argparse.Namespace) -> int:
+    """Embed every digested summary that lacks a vector; with --model/--dims, switch search to that model."""
+    if not os.path.isfile(args.db):
+        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
+        return 1
+    if args.dims is not None and args.dims < 0:
+        print("Error: --dims must be 0 (model default) or positive.", file=sys.stderr)
+        return 2
+
+    db = DigestDatabase(args.db)
+    try:
+        current = db.get_embedding_settings()
+        default_model, default_dims = current or _configured_embedding()
+        model = args.model or default_model
+        if args.dims is not None:
+            dims = args.dims
+        else:
+            dims = default_dims if model == default_model else 0
+        embedder = build_embedding_client(model, dims, url=args.embed_url)
+        snapshot_ids = db.preferred_snapshot_ids()
+        try:
+            added = embed_snapshots(db, embedder, snapshot_ids)
+        except EmbeddingError as err:
+            kept = f" Search keeps using {current[0]}." if current else ""
+            print(f"Error: embedding failed: {err}\nVectors finished so far are saved.{kept}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\nInterrupted. Vectors finished so far are saved; rerun to continue.", file=sys.stderr)
+            return 130
+        new_settings = (embedder.model_name, embedder.dims)
+        db.set_embedding_settings(*new_settings)
+        embedded, total = embedding_coverage(db, *new_settings, snapshot_ids)
+        size = f"{embedder.dims} dims" if embedder.dims else "native size"
+        print(f"Embedded {added} new text(s) (summaries and code chunks) with {embedder.model_name} ({size}); {embedded}/{total} covered.")
+        if current and current != new_settings:
+            print(f"Search now uses {embedder.model_name} (was {current[0]}, dims {current[1] or 'native'}).")
+        if args.prune:
+            pruned = db.prune_embeddings(*new_settings, referenced_embedding_hashes(db))
+            print(f"Pruned {pruned} vector(s) of other models or sizes, or of text no digest still contains.")
         return 0
     finally:
         db.close()
@@ -552,6 +714,8 @@ def _add_digest_arguments(p: argparse.ArgumentParser, legacy_mode: bool = False)
         help="Stop at the first file that fails (default: report the error and continue with the next file)",
     )
     p.add_argument("--export-md", help="Optional path to output Markdown hierarchy report")
+    p.add_argument("--no-embed", action="store_true", help="Skip embedding the new summaries for vector search")
+    p.add_argument("--embed-url", default=None, help=EMBED_URL_HELP)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -588,6 +752,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_search.add_argument("query", help="Search query terms, state variables, or endpoint paths")
     p_search.add_argument("--file", default=None, help="Optional file filter")
     p_search.add_argument("--limit", type=int, default=8, help="Maximum hits to return (default: 8)")
+    p_search.add_argument(
+        "--mode",
+        choices=["hybrid", "fts", "vector"],
+        default="hybrid",
+        help=(
+            "hybrid: full-text and vector results fused by rank (default); fts: exact words only; "
+            "vector: similarity to each block's summary or code, whichever matches better"
+        ),
+    )
+    p_search.add_argument("--embed-url", default=None, help=EMBED_URL_HELP)
     p_search.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     # 6. symbols
@@ -596,6 +770,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_symbols.add_argument("--type", choices=["function", "class", "state_access", "js_bridge"], default=None, help="Filter by symbol type")
     p_symbols.add_argument("--lang", choices=sorted(PROFILES.keys()), default=None, help="Override language profile")
     p_symbols.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
+
+    # 7. embed
+    p_embed = subparsers.add_parser(
+        "embed",
+        help="Create missing summary vectors; with --model/--dims, re-vectorize everything and switch search to it",
+    )
+    p_embed.add_argument(
+        "--model",
+        default=None,
+        help=f"Ollama embedding model (default: the database's current one, else $HASCD_EMBED_MODEL or {DEFAULT_EMBED_MODEL})",
+    )
+    p_embed.add_argument(
+        "--dims",
+        type=int,
+        default=None,
+        help="Vector size for models that support custom dimensions (0 = model default; also $HASCD_EMBED_DIMS)",
+    )
+    p_embed.add_argument("--prune", action="store_true", help="Delete vectors of other models/sizes and of replaced summaries")
+    p_embed.add_argument("--embed-url", default=None, help=EMBED_URL_HELP)
+    p_embed.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     return parser
 
@@ -632,6 +826,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_search(args)
     if args.subcommand == "symbols":
         return _cmd_symbols(args)
+    if args.subcommand == "embed":
+        return _cmd_embed(args)
 
     parser.print_help()
     return 0

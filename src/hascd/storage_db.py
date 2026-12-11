@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -328,6 +329,23 @@ CREATE TABLE IF NOT EXISTS file_symbols (
     line_end INTEGER
 );
 
+-- Vectors of summaries and code chunks, keyed by the text's hash so a text is embedded once per model and size.
+-- dims is the requested size (0 = the model's native size); the stored vector is L2-normalized float32.
+CREATE TABLE IF NOT EXISTS node_embeddings (
+    text_hash TEXT NOT NULL,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    vector BLOB NOT NULL,
+    PRIMARY KEY (text_hash, model, dims)
+);
+
+-- The embedding model and size search uses (one row). Changed only by a completed `hascd embed` switch.
+CREATE TABLE IF NOT EXISTS embedding_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_snapshots_lookup ON file_snapshots(file_path, git_commit_hash);
 CREATE INDEX IF NOT EXISTS idx_nodes_level ON digest_nodes(snapshot_id, level);
 CREATE INDEX IF NOT EXISTS idx_nodes_lines ON digest_nodes(snapshot_id, line_start, line_end);
@@ -373,6 +391,11 @@ class AmbiguousFileError(LookupError):
         self.query = query
         self.candidates = candidates
         super().__init__(f"'{query}' matches multiple digested files: {', '.join(candidates)}")
+
+
+def embedding_text_hash(text: str) -> str:
+    """Key of an embedded text (a summary or a code chunk) in node_embeddings."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _normalize_path_for_match(path: str) -> str:
@@ -945,3 +968,85 @@ COMMIT;
             (snapshot_id,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_embedding_settings(self) -> tuple[str, int] | None:
+        """The (model, dims) search embeds queries with, or None before anything was embedded."""
+        row = self.conn.execute("SELECT model, dims FROM embedding_settings WHERE id = 1").fetchone()
+        return (str(row["model"]), int(row["dims"])) if row else None
+
+    def set_embedding_settings(self, model: str, dims: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO embedding_settings (id, model, dims) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET model = excluded.model, dims = excluded.dims",
+                (model, dims),
+            )
+
+    def embedding_sources(self, snapshot_ids: Sequence[int]) -> list[dict[str, Any]]:
+        """node_uid, summary_intent and code_text of every node in snapshot_ids (the texts that get embedded)."""
+        rows = self.conn.execute(
+            """
+            SELECT node_uid, summary_intent, code_text FROM digest_nodes
+            WHERE snapshot_id IN (SELECT value FROM json_each(?))
+            ORDER BY node_uid
+            """,
+            (json.dumps(list(snapshot_ids)),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def stored_embedding_hashes(self, model: str, dims: int) -> set[str]:
+        rows = self.conn.execute("SELECT text_hash FROM node_embeddings WHERE model = ? AND dims = ?", (model, dims))
+        return {str(r["text_hash"]) for r in rows}
+
+    def load_embeddings(self, model: str, dims: int) -> dict[str, bytes]:
+        """text_hash -> packed vector for every stored vector of (model, dims)."""
+        rows = self.conn.execute(
+            "SELECT text_hash, vector FROM node_embeddings WHERE model = ? AND dims = ?", (model, dims)
+        )
+        return {str(r["text_hash"]): bytes(r["vector"]) for r in rows}
+
+    def embedding_vector_length(self, model: str, dims: int) -> int | None:
+        """Length of the vectors already stored for (model, dims), or None when there are none."""
+        row = self.conn.execute(
+            "SELECT length(vector) AS n FROM node_embeddings WHERE model = ? AND dims = ? LIMIT 1", (model, dims)
+        ).fetchone()
+        return int(row["n"]) // 4 if row else None
+
+    def save_embeddings(self, model: str, dims: int, rows: list[tuple[str, bytes]]) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO node_embeddings (text_hash, model, dims, vector) VALUES (?, ?, ?, ?)",
+                [(text_hash, model, dims, blob) for text_hash, blob in rows],
+            )
+
+    def nodes_with_files(self, node_uids: Sequence[int]) -> dict[int, dict[str, Any]]:
+        """node_uid -> node row plus file_path and language."""
+        rows = self.conn.execute(
+            """
+            SELECT d.*, s.file_path, s.language
+            FROM digest_nodes d JOIN file_snapshots s ON d.snapshot_id = s.snapshot_id
+            WHERE d.node_uid IN (SELECT value FROM json_each(?))
+            """,
+            (json.dumps(list(node_uids)),),
+        ).fetchall()
+        return {int(r["node_uid"]): dict(r) for r in rows}
+
+    def prune_embeddings(self, keep_model: str, keep_dims: int, keep_hashes: set[str]) -> int:
+        """Delete vectors of every other model/size, and vectors whose text_hash is not in keep_hashes."""
+        with self.conn:
+            self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS keep_hashes (text_hash TEXT PRIMARY KEY)")
+            self.conn.execute("DELETE FROM keep_hashes")
+            self.conn.executemany("INSERT OR IGNORE INTO keep_hashes VALUES (?)", [(h,) for h in keep_hashes])
+            cur = self.conn.execute(
+                """
+                DELETE FROM node_embeddings
+                WHERE NOT (model = ? AND dims = ?)
+                OR text_hash NOT IN (SELECT text_hash FROM keep_hashes)
+                """,
+                (keep_model, keep_dims),
+            )
+            self.conn.execute("DROP TABLE keep_hashes")
+        return cur.rowcount
+
+    def all_snapshot_ids(self) -> list[int]:
+        return [int(r["snapshot_id"]) for r in self.conn.execute("SELECT snapshot_id FROM file_snapshots")]
