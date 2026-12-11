@@ -41,6 +41,7 @@ class SlicePacket:
     scope_path: tuple[str, ...] = ()
 
 
+_SCRIPT_OPEN = b"<script"
 _SCRIPT_BLOCK_BYTES_RE = re.compile(rb"(<script\b[^>]*>)([\s\S]*?)(</script>)", re.IGNORECASE)
 _PHP_TAG_SPAN_BYTES_RE = re.compile(rb"<\?(?:php|=)?[\s\S]*?\?>", re.IGNORECASE)
 
@@ -134,6 +135,14 @@ def _make_slice_dict(
     return d
 
 
+_HTML_NODE_TYPES = ("text", "inline_html", "text_interpolation")
+_SKIPPED_NODE_TYPES = ("php_tag", "comment")
+# A <script> open tag of at most this many tokens is attached to the first JS slice of its body, and a close
+# tag of at most CLOSE_TAG_MAX_TOKENS to the last, so the tags stay with the code they delimit.
+_OPEN_TAG_MAX_TOKENS = 40
+_CLOSE_TAG_MAX_TOKENS = 20
+
+
 def _collect_raw_slices(
     root_node: Node,
     source_bytes: bytes,
@@ -141,244 +150,235 @@ def _collect_raw_slices(
     max_tokens: int,
 ) -> list[dict[str, Any]]:
     """Collect raw uncoalesced CST slices without mutating block IDs."""
-    slices: list[dict[str, Any]] = []
+    return _RawSlicer(source_bytes, profile, max_tokens).collect(root_node)
 
-    def split_php_html_and_scripts(
-        span_nodes: list[Node],
-        span_start: int,
-        span_end: int,
-    ) -> bool:
-        """Split a PHP HTML/template byte span containing <script>...</script> blocks."""
-        # Strip leading '?>' and trailing '<?php' / '<?' delimiters from text_interpolation spans
-        raw_span = source_bytes[span_start:span_end]
-        lead_m = re.match(rb"^\s*\?>", raw_span)
-        if lead_m:
-            span_start += lead_m.end()
-        raw_span = source_bytes[span_start:span_end]
-        trail_m = re.search(rb"<\?(?:php|=)?\s*$", raw_span, re.IGNORECASE)
-        if trail_m:
-            span_end = span_start + trail_m.start()
 
-        if span_end <= span_start:
-            return False
+class _RawSlicer:
+    """Buckets a CST into slices of at most max_tokens, descending into oversized nodes.
 
-        span_bytes = source_bytes[span_start:span_end]
-        matches = list(_SCRIPT_BLOCK_BYTES_RE.finditer(span_bytes))
-        if not matches:
-            return False
+    PHP templates get special handling: HTML spans holding <script> blocks are split so each script body is
+    sliced as JavaScript (with byte offsets mapped back to the PHP file), and an inline <?php ... ?> that cuts a
+    <script> span in two is kept together with it.
+    """
 
-        js_lang = tree_sitter.Language(tree_sitter_javascript.language())
-        js_parser = tree_sitter.Parser(js_lang)
-        js_profile = PROFILES["javascript"]
-        outer_anchor = span_nodes[0]
+    def __init__(self, source_bytes: bytes, profile: LanguageProfile, max_tokens: int) -> None:
+        self.source = source_bytes
+        self.profile = profile
+        self.max_tokens = max_tokens
+        self.slices: list[dict[str, Any]] = []
 
-        cursor = 0
-        for m in matches:
-            # 1. Preserve any non-whitespace HTML before this <script> tag
-            if m.start() > cursor:
-                html_before = span_bytes[cursor : m.start()]
-                if html_before.strip():
-                    slices.append(
-                        _make_slice_dict(
-                            source_bytes,
-                            [outer_anchor],
-                            span_start + cursor,
-                            span_start + m.start(),
-                        )
-                    )
+    def collect(self, root_node: Node) -> list[dict[str, Any]]:
+        parent_index = ParentIndex(root_node)
+        if not root_node.children:
+            self._emit([root_node], root_node.start_byte, root_node.end_byte)
+        else:
+            self._walk(root_node)
+        for sl in self.slices:
+            sl.setdefault("parent_index", parent_index)
+        return self.slices
 
-            # 2. Sub-slice the <script>...</script> body using masked UTF-8 bytes
-            js_rel_start = m.start(2)
-            js_rel_end = m.end(2)
-            js_raw_bytes = span_bytes[js_rel_start:js_rel_end]
-            sanitized_js = _mask_php_preserving_bytes_and_lines(js_raw_bytes)
+    def _emit(self, nodes: list[Node], start: int, end: int, sub_context: Any = None) -> None:
+        self.slices.append(_make_slice_dict(self.source, nodes, start, end, sub_context=sub_context))
 
-            if sanitized_js.strip():
-                js_tree = js_parser.parse(sanitized_js)
-                js_raw_slices = _collect_raw_slices(js_tree.root_node, sanitized_js, js_profile, max_tokens=max_tokens)
-                js_raw_slices = [s for s in js_raw_slices if s["raw_code"].strip()]
-                js_raw_slices.sort(key=lambda s: s["start_byte"])
-                js_coalesced = coalesce_slices(js_raw_slices, sanitized_js, max_tokens=max_tokens)
-            else:
-                js_coalesced = []
+    def _walk(self, root_node: Node) -> None:
+        """Iterative depth-first driver.
 
-            if js_coalesced:
-                js_abs_base = span_start + js_rel_start
-                for j_idx, js_sl in enumerate(js_coalesced):
-                    abs_start = js_abs_base + js_sl["start_byte"]
-                    abs_end = js_abs_base + js_sl["end_byte"]
-                    # Attach <script...> open tag to first JS slice and </script> close tag to last JS slice
-                    if j_idx == 0:
-                        open_tag_tokens = estimate_tokens(span_bytes[m.start() : js_rel_start].decode("utf-8", errors="replace"))
-                        if open_tag_tokens <= 40:
-                            abs_start = span_start + m.start()
-                    if j_idx == len(js_coalesced) - 1:
-                        close_tag_tokens = estimate_tokens(span_bytes[js_rel_end : m.end()].decode("utf-8", errors="replace"))
-                        if close_tag_tokens <= 20:
-                            abs_end = span_start + m.end()
-
-                    slices.append(
-                        _make_slice_dict(
-                            source_bytes,
-                            [outer_anchor],
-                            abs_start,
-                            abs_end,
-                            sub_context=(js_sl["ast_nodes"], js_abs_base, js_profile, js_sl.get("parent_index")),
-                        )
-                    )
-            else:
-                # Empty or unparseable script block: keep whole <script>...</script> verbatim
-                if span_bytes[m.start() : m.end()].strip():
-                    slices.append(
-                        _make_slice_dict(
-                            source_bytes,
-                            [outer_anchor],
-                            span_start + m.start(),
-                            span_start + m.end(),
-                        )
-                    )
-
-            cursor = m.end()
-
-        # 3. Preserve any trailing non-whitespace HTML after the final </script>
-        if cursor < len(span_bytes):
-            html_after = span_bytes[cursor:]
-            if html_after.strip():
-                slices.append(
-                    _make_slice_dict(
-                        source_bytes,
-                        [outer_anchor],
-                        span_start + cursor,
-                        span_end,
-                    )
-                )
-
-        return True
-
-    def group_php_split_scripts(node_list: list[Node]) -> list[list[Node]]:
-        """Group sibling CST nodes when an inline <?php ... ?> splits a <script>...</script> span."""
-        if profile.name != "php":
-            return [[n] for n in node_list]
-
-        html_node_types = ("text", "inline_html", "text_interpolation")
-        grouped: list[list[Node]] = []
-        i = 0
-        n_len = len(node_list)
-        while i < n_len:
-            node = node_list[i]
-            if node.type in html_node_types:
-                raw_b = source_bytes[node.start_byte : node.end_byte]
-                lower_b = raw_b.lower()
-                # Check if an unclosed <script tag starts in this HTML/interpolation node
-                last_open = lower_b.rfind(b"<script")
-                last_close = lower_b.rfind(b"</script>")
-                if last_open != -1 and last_close < last_open:
-                    span = [node]
-                    j = i + 1
-                    closed = False
-                    while j < n_len:
-                        nxt = node_list[j]
-                        span.append(nxt)
-                        if nxt.type in html_node_types:
-                            nxt_low = source_bytes[nxt.start_byte : nxt.end_byte].lower()
-                            new_open = nxt_low.rfind(b"<script")
-                            new_close = nxt_low.rfind(b"</script>")
-                            if new_close != -1 and new_close > new_open:
-                                closed = True
-                                j += 1
-                                break
-                        j += 1
-                    if closed:
-                        grouped.append(span)
-                        i = j
-                        continue
-            grouped.append([node])
-            i += 1
-        return grouped
-
-    def process_group(node_list: list[Node]) -> Iterator[Node]:
-        """Bucket sibling nodes into slices; yield each oversized node that must be descended into.
-
-        A generator so the driver below can descend iteratively (deeply nested legacy code, e.g. thousands of
-        chained string concatenations, would exceed Python's recursion limit) while keeping the exact slice
-        emission order of a depth-first recursive walk.
+        Each frame is a _process_group generator; descending into an oversized node pushes a new frame, and the
+        parent frame resumes exactly where it left off once that finishes. Deeply nested legacy code (e.g.
+        thousands of chained string concatenations) would exceed Python's recursion limit otherwise.
         """
+        frames: list[Iterator[Node]] = [self._process_group(list(root_node.children))]
+        while frames:
+            node = next(frames[-1], None)
+            if node is None:
+                frames.pop()
+            elif self._is_php_html_with_script(node) and self._split_php_html_and_scripts(
+                [node], node.start_byte, node.end_byte
+            ):
+                continue
+            elif node.children:
+                frames.append(self._process_group(list(node.children)))
+            else:
+                self._emit([node], node.start_byte, node.end_byte)
+
+    def _is_php_html_with_script(self, node: Node) -> bool:
+        return (
+            self.profile.name == "php"
+            and node.type in _HTML_NODE_TYPES
+            and _SCRIPT_OPEN in self.source[node.start_byte : node.end_byte].lower()
+        )
+
+    # -- Bucketing ---------------------------------------------------------------------------------------
+
+    def _process_group(self, node_list: list[Node]) -> Iterator[Node]:
+        """Bucket sibling nodes into slices; yield each oversized node that must be descended into."""
         bucket: list[Node] = []
         bucket_tokens = 0
-        bucket_start = 0
 
-        for item_nodes in group_php_split_scripts(node_list):
-            if len(item_nodes) == 1 and item_nodes[0].type in ("php_tag", "comment"):
+        for item_nodes in self._group_php_split_scripts(node_list):
+            if len(item_nodes) == 1 and item_nodes[0].type in _SKIPPED_NODE_TYPES:
                 continue
 
             span_start = item_nodes[0].start_byte
             span_end = item_nodes[-1].end_byte
-            span_text = source_bytes[span_start:span_end].decode("utf-8", errors="replace")
-            tokens = estimate_tokens(span_text)
+            tokens = estimate_tokens(self.source[span_start:span_end].decode("utf-8", errors="replace"))
 
-            if tokens > max_tokens:
-                if bucket:
-                    slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
-                    bucket = []
-                    bucket_tokens = 0
-
-                if len(item_nodes) > 1:
-                    # Multi-node PHP+HTML <script> span exceeding max_tokens
-                    if not split_php_html_and_scripts(item_nodes, span_start, span_end):
-                        for sub_n in item_nodes:
-                            if sub_n.type not in ("php_tag", "comment"):
-                                yield sub_n
-                else:
-                    yield item_nodes[0]
+            # Close the bucket before an oversized item, or when this item would overflow it.
+            if bucket and (tokens > self.max_tokens or bucket_tokens + tokens > self.max_tokens):
+                self._emit_bucket(bucket)
+                bucket, bucket_tokens = [], 0
+            if tokens > self.max_tokens:
+                yield from self._oversized_item(item_nodes, span_start, span_end)
             else:
-                if bucket and (bucket_tokens + tokens > max_tokens):
-                    slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
-                    bucket = list(item_nodes)
-                    bucket_tokens = tokens
-                    bucket_start = span_start
-                else:
-                    if not bucket:
-                        bucket_start = span_start
-                    bucket.extend(item_nodes)
-                    bucket_tokens += tokens
+                bucket.extend(item_nodes)
+                bucket_tokens += tokens
 
         if bucket:
-            slices.append(_make_slice_dict(source_bytes, bucket, bucket_start, bucket[-1].end_byte))
+            self._emit_bucket(bucket)
 
-    parent_index = ParentIndex(root_node)
+    def _emit_bucket(self, bucket: list[Node]) -> None:
+        self._emit(bucket, bucket[0].start_byte, bucket[-1].end_byte)
 
-    if not root_node.children:
-        slices.append(_make_slice_dict(source_bytes, [root_node], root_node.start_byte, root_node.end_byte))
-        for sl in slices:
-            sl.setdefault("parent_index", parent_index)
-        return slices
+    def _oversized_item(self, item_nodes: list[Node], span_start: int, span_end: int) -> Iterator[Node]:
+        """Nodes to descend into for an item over max_tokens (a single node, or a PHP+HTML <script> span)."""
+        if len(item_nodes) == 1:
+            yield item_nodes[0]
+        elif not self._split_php_html_and_scripts(item_nodes, span_start, span_end):
+            yield from (n for n in item_nodes if n.type not in _SKIPPED_NODE_TYPES)
 
-    # Iterative depth-first driver: each frame is a process_group generator; descending into an oversized
-    # node pushes a new frame, and the parent frame resumes exactly where it left off once that finishes.
-    frames: list[Iterator[Node]] = [process_group(list(root_node.children))]
-    while frames:
-        node = next(frames[-1], None)
-        if node is None:
-            frames.pop()
-            continue
+    # -- PHP: keep a <script> span together when an inline <?php ... ?> splits it -------------------------
 
-        raw_b = source_bytes[node.start_byte : node.end_byte]
-        if (
-            profile.name == "php"
-            and node.type in ("text", "inline_html", "text_interpolation")
-            and b"<script" in raw_b.lower()
-            and split_php_html_and_scripts([node], node.start_byte, node.end_byte)
-        ):
-            continue
+    def _group_php_split_scripts(self, node_list: list[Node]) -> list[list[Node]]:
+        """Group sibling CST nodes when an inline <?php ... ?> splits a <script>...</script> span."""
+        if self.profile.name != "php":
+            return [[n] for n in node_list]
 
-        if node.children:
-            frames.append(process_group(list(node.children)))
-        else:
-            slices.append(_make_slice_dict(source_bytes, [node], node.start_byte, node.end_byte))
+        grouped: list[list[Node]] = []
+        i = 0
+        while i < len(node_list):
+            span = self._script_span_from(node_list, i) if self._opens_unclosed_script(node_list[i]) else None
+            if span:
+                grouped.append(span)
+                i += len(span)
+            else:
+                grouped.append([node_list[i]])
+                i += 1
+        return grouped
 
-    for sl in slices:
-        sl.setdefault("parent_index", parent_index)
-    return slices
+    def _html_lower(self, node: Node) -> bytes | None:
+        if node.type not in _HTML_NODE_TYPES:
+            return None
+        return self.source[node.start_byte : node.end_byte].lower()
+
+    def _opens_unclosed_script(self, node: Node) -> bool:
+        """An HTML node whose last <script tag is not closed within the node."""
+        low = self._html_lower(node)
+        if low is None:
+            return False
+        last_open = low.rfind(_SCRIPT_OPEN)
+        return last_open != -1 and low.rfind(b"</script>") < last_open
+
+    def _closes_script(self, node: Node) -> bool:
+        """An HTML node whose last </script> comes after its last <script tag."""
+        low = self._html_lower(node)
+        if low is None:
+            return False
+        last_close = low.rfind(b"</script>")
+        return last_close != -1 and last_close > low.rfind(_SCRIPT_OPEN)
+
+    def _script_span_from(self, node_list: list[Node], i: int) -> list[Node] | None:
+        """node_list[i] plus following siblings up to the node that closes the script, or None if none does."""
+        for j in range(i + 1, len(node_list)):
+            if self._closes_script(node_list[j]):
+                return node_list[i : j + 1]
+        return None
+
+    # -- PHP: slice <script> bodies inside HTML spans as JavaScript ----------------------------------------
+
+    def _split_php_html_and_scripts(self, span_nodes: list[Node], span_start: int, span_end: int) -> bool:
+        """Split a PHP HTML/template byte span containing <script>...</script> blocks. False if none found."""
+        span_start, span_end = self._strip_php_delimiters(span_start, span_end)
+        if span_end <= span_start:
+            return False
+
+        span_bytes = self.source[span_start:span_end]
+        matches = list(_SCRIPT_BLOCK_BYTES_RE.finditer(span_bytes))
+        if not matches:
+            return False
+
+        js_parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_javascript.language()))
+        anchor = [span_nodes[0]]
+        cursor = 0
+        for m in matches:
+            # Non-whitespace HTML before this <script> tag stays as its own slice.
+            if m.start() > cursor and span_bytes[cursor : m.start()].strip():
+                self._emit(anchor, span_start + cursor, span_start + m.start())
+            self._emit_script_block(m, span_bytes, span_start, anchor, js_parser)
+            cursor = m.end()
+
+        # Trailing non-whitespace HTML after the final </script>.
+        if cursor < len(span_bytes) and span_bytes[cursor:].strip():
+            self._emit(anchor, span_start + cursor, span_end)
+        return True
+
+    def _strip_php_delimiters(self, span_start: int, span_end: int) -> tuple[int, int]:
+        """Drop a leading '?>' and a trailing '<?php' / '<?' / '<?=' from a text_interpolation span."""
+        lead_m = re.match(rb"^\s*\?>", self.source[span_start:span_end])
+        if lead_m:
+            span_start += lead_m.end()
+        trail_m = re.search(rb"<\?(?:php|=)?\s*$", self.source[span_start:span_end], re.IGNORECASE)
+        if trail_m:
+            span_end = span_start + trail_m.start()
+        return span_start, span_end
+
+    def _emit_script_block(
+        self,
+        m: re.Match[bytes],
+        span_bytes: bytes,
+        span_start: int,
+        anchor: list[Node],
+        js_parser: tree_sitter.Parser,
+    ) -> None:
+        """Emit the JS slices of one <script> block, or the whole block verbatim if its body yields none."""
+        js_rel_start, js_rel_end = m.start(2), m.end(2)
+        sanitized_js = _mask_php_preserving_bytes_and_lines(span_bytes[js_rel_start:js_rel_end])
+        js_slices = self._slice_javascript(sanitized_js, js_parser)
+
+        if not js_slices:
+            # Empty or unparseable script block: keep the whole <script>...</script> verbatim.
+            if span_bytes[m.start() : m.end()].strip():
+                self._emit(anchor, span_start + m.start(), span_start + m.end())
+            return
+
+        open_tag_fits = (
+            estimate_tokens(span_bytes[m.start() : js_rel_start].decode("utf-8", errors="replace")) <= _OPEN_TAG_MAX_TOKENS
+        )
+        close_tag_fits = (
+            estimate_tokens(span_bytes[js_rel_end : m.end()].decode("utf-8", errors="replace")) <= _CLOSE_TAG_MAX_TOKENS
+        )
+        js_abs_base = span_start + js_rel_start
+        js_profile = PROFILES["javascript"]
+        last = len(js_slices) - 1
+        for j_idx, js_sl in enumerate(js_slices):
+            abs_start = js_abs_base + js_sl["start_byte"]
+            abs_end = js_abs_base + js_sl["end_byte"]
+            # Attach the <script ...> open tag to the first JS slice and </script> to the last.
+            if j_idx == 0 and open_tag_fits:
+                abs_start = span_start + m.start()
+            if j_idx == last and close_tag_fits:
+                abs_end = span_start + m.end()
+            sub_context = (js_sl["ast_nodes"], js_abs_base, js_profile, js_sl.get("parent_index"))
+            self._emit(anchor, abs_start, abs_end, sub_context=sub_context)
+
+    def _slice_javascript(self, sanitized_js: bytes, js_parser: tree_sitter.Parser) -> list[dict[str, Any]]:
+        """Coalesced JS slices of a masked script body (offsets relative to the body), [] if it has no code."""
+        if not sanitized_js.strip():
+            return []
+        js_tree = js_parser.parse(sanitized_js)
+        raw = _collect_raw_slices(js_tree.root_node, sanitized_js, PROFILES["javascript"], max_tokens=self.max_tokens)
+        raw = [s for s in raw if s["raw_code"].strip()]
+        raw.sort(key=lambda s: s["start_byte"])
+        return coalesce_slices(raw, sanitized_js, max_tokens=self.max_tokens)
 
 
 def slice_cst(

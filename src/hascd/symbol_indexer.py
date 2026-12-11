@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from tree_sitter import Node
 
 
+ENDPOINT_PREFIX = "endpoint: "
 _SCRIPT_RE = re.compile(rb"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
 _PHP_MASK_RE = re.compile(rb"<\?(?:php|=)?[\s\S]*?\?>", re.IGNORECASE)
 
@@ -26,15 +27,15 @@ _PHP_MASK_RE = re.compile(rb"<\?(?:php|=)?[\s\S]*?\?>", re.IGNORECASE)
 def _extract_name_from_signature(sig: str, symbol_type: str) -> str:
     """Fallback identifier extractor when 'ident' is not pre-populated on a symbol dict."""
     cleaned = sig[4:].strip() if sig.startswith("js: ") else sig.strip()
-    if cleaned.startswith("endpoint: "):
-        return cleaned[len("endpoint: ") :].strip()
+    if cleaned.startswith(ENDPOINT_PREFIX):
+        return cleaned[len(ENDPOINT_PREFIX) :].strip()
 
     if symbol_type == "class":
         m = re.search(r"\b(?:class|struct|interface|trait|enum|type|namespace)\s+([a-zA-Z_][a-zA-Z0-9_]*)", cleaned)
         if m:
             return m.group(1)
     elif symbol_type in ("function", "js_bridge"):
-        m = re.search(r"\b(?:function|def)\s+&?\s*([a-zA-Z_][a-zA-Z0-9_]*)", cleaned)
+        m = re.search(r"\b(?:function|def)\s+(?:&\s*)?([a-zA-Z_][a-zA-Z0-9_]*)", cleaned)
         if m:
             return m.group(1)
         m = re.search(r"\b(?:const|let|var)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::[^=]+)?=", cleaned)
@@ -95,6 +96,88 @@ def _collapse_signature(source_bytes: bytes, start_byte: int, end_byte: int, max
     return collapsed
 
 
+_TYPE_DECL_KEYWORDS = ("class", "struct", "namespace", "interface", "trait", "enum", "type_alias")
+_BOUND_FUNCTION_TYPES = ("arrow_function", "function_expression")
+_ASSIGNMENT_PARENT_TYPES = ("assignment_expression", "pair", "public_field_definition", "field_definition")
+# Inline callbacks bound to these property names are anonymous handlers, not named functions.
+_ANON_CALLBACK_NAMES = ("success", "error", "complete", "then", "catch")
+
+
+def _resolve_scope_target(node: Node) -> Node | None:
+    """The definition node to describe for a scope root, or None when it must be skipped.
+
+    Python decorated_definition unwraps to its inner def/class, and that inner node is skipped when met on its
+    own (its decorated parent already covers it). C/C++ forward struct/class declarations (no body) are skipped.
+    """
+    if node.type == "decorated_definition":
+        target = node.child_by_field_name("definition")
+        if target is None:
+            return None
+    elif node.parent is not None and node.parent.type == "decorated_definition":
+        return None
+    else:
+        target = node
+    if target.type in ("struct_specifier", "class_specifier") and target.child_by_field_name("body") is None:
+        return None
+    return target
+
+
+def _declared_name(target_node: Node, source_bytes: bytes) -> str:
+    """Name from a direct 'name' field (Python, PHP, JS, TS, C/C++ types), else from a C/C++ declarator chain."""
+    for field in ("name", "declarator"):
+        field_node = target_node.child_by_field_name(field)
+        if field_node is not None:
+            ident = _unwrap_declarator_name(field_node, source_bytes)
+            if ident:
+                return ident
+    return ""
+
+
+def _declaration_start_byte(declarator: Node) -> int:
+    """Start of `[export] const|let|var x = ...` around a variable_declarator (the declarator itself otherwise)."""
+    decl = declarator.parent
+    if decl is None or decl.type not in ("lexical_declaration", "variable_declaration"):
+        return declarator.start_byte
+    exported = decl.parent
+    return exported.start_byte if exported is not None and exported.type == "export_statement" else decl.start_byte
+
+
+def _bound_function_name(target_node: Node, source_bytes: bytes, sig_start_byte: int) -> tuple[str, int]:
+    """(name, signature start) of a JS/TS arrow function or function expression bound to a variable, property or
+    field; ("", sig_start_byte) when it is not bound to a name."""
+    parent = target_node.parent
+    if parent is None:
+        return "", sig_start_byte
+    if parent.type == "variable_declarator":
+        lhs = parent.child_by_field_name("name")
+        if lhs is None:
+            return "", sig_start_byte
+        return _unwrap_declarator_name(lhs, source_bytes), _declaration_start_byte(parent)
+    if parent.type in _ASSIGNMENT_PARENT_TYPES:
+        lhs = parent.child_by_field_name("left") or parent.child_by_field_name("key") or parent.child_by_field_name("name")
+        if lhs is None:
+            return "", sig_start_byte
+        raw_lhs = source_bytes[lhs.start_byte : lhs.end_byte].decode("utf-8", errors="replace").strip()
+        return raw_lhs.split(".")[-1].strip("'\""), parent.start_byte
+    return "", sig_start_byte
+
+
+def _signature_line(
+    outer_node: Node,
+    target_node: Node,
+    sig_start_byte: int,
+    source_bytes: bytes,
+    source_lines: list[str],
+    profile: LanguageProfile,
+) -> str:
+    """One-line signature: everything from sig_start_byte up to the body, else the scope's first source line."""
+    body_start = _find_body_start_byte(target_node, profile)
+    if body_start is not None and body_start > sig_start_byte:
+        return _collapse_signature(source_bytes, sig_start_byte, body_start)
+    start_row = outer_node.start_point.row
+    return source_lines[start_row].strip().rstrip("{").strip() if start_row < len(source_lines) else ""
+
+
 def _extract_scope_symbol(
     node: Node,
     source_bytes: bytes,
@@ -102,97 +185,31 @@ def _extract_scope_symbol(
     profile: LanguageProfile,
 ) -> dict[str, Any] | None:
     """Extract structured symbol dictionary (name, ident, type, line_start, line_end) from a CST scope root."""
-    outer_node = node
-    target_node = node
-
-    # Unwrap Python decorated_definition -> inner function_definition / class_definition
-    if node.type == "decorated_definition":
-        inner = node.child_by_field_name("definition")
-        if inner is None:
-            return None
-        target_node = inner
-
-    # Skip inner Python def/class if its direct parent is decorated_definition (already handled by parent)
-    if node.parent is not None and node.parent.type == "decorated_definition" and outer_node == target_node:
+    target_node = _resolve_scope_target(node)
+    if target_node is None:
         return None
+    sym_type = "class" if any(k in target_node.type for k in _TYPE_DECL_KEYWORDS) else "function"
 
-    # Skip C/C++ forward struct/class declarations that have no body
-    if target_node.type in ("struct_specifier", "class_specifier") and target_node.child_by_field_name("body") is None:
-        return None
-
-    is_type_decl = any(
-        k in target_node.type
-        for k in ("class", "struct", "namespace", "interface", "trait", "enum", "type_alias")
-    )
-    sym_type = "class" if is_type_decl else "function"
-
-    ident = ""
-    sig_start_byte = outer_node.start_byte
-
-    # 1. Direct 'name' field (Python, PHP, JS, TS, C/C++ struct/class/namespace)
-    name_node = target_node.child_by_field_name("name")
-    if name_node is not None:
-        ident = _unwrap_declarator_name(name_node, source_bytes)
-
-    # 2. C/C++ declarator chain on function_definition
-    if not ident:
-        decl_node = target_node.child_by_field_name("declarator")
-        if decl_node is not None:
-            ident = _unwrap_declarator_name(decl_node, source_bytes)
-
-    # 3. JS / TS / TSX arrow_function or function_expression bound to variable / property / field
-    if not ident and target_node.type in ("arrow_function", "function_expression"):
-        parent = target_node.parent
-        if parent is not None:
-            if parent.type == "variable_declarator":
-                lhs = parent.child_by_field_name("name")
-                if lhs is not None:
-                    ident = _unwrap_declarator_name(lhs, source_bytes)
-                    decl_parent = parent.parent
-                    if decl_parent is not None and decl_parent.type in ("lexical_declaration", "variable_declaration"):
-                        exp_parent = decl_parent.parent
-                        if exp_parent is not None and exp_parent.type == "export_statement":
-                            sig_start_byte = exp_parent.start_byte
-                        else:
-                            sig_start_byte = decl_parent.start_byte
-                    else:
-                        sig_start_byte = parent.start_byte
-            elif parent.type in ("assignment_expression", "pair", "public_field_definition", "field_definition"):
-                lhs = (
-                    parent.child_by_field_name("left")
-                    or parent.child_by_field_name("key")
-                    or parent.child_by_field_name("name")
-                )
-                if lhs is not None:
-                    raw_lhs = source_bytes[lhs.start_byte : lhs.end_byte].decode("utf-8", errors="replace").strip()
-                    ident = raw_lhs.split(".")[-1].strip("'\"")
-                    sig_start_byte = parent.start_byte
-        # Skip anonymous inline arrow/function callbacks (e.g. .map(x => x + 1) or success: function(res) if unnamed)
-        if not ident or ident in ("success", "error", "complete", "then", "catch"):
+    ident = _declared_name(target_node, source_bytes)
+    sig_start_byte = node.start_byte
+    if not ident and target_node.type in _BOUND_FUNCTION_TYPES:
+        ident, sig_start_byte = _bound_function_name(target_node, source_bytes, sig_start_byte)
+        # Skip anonymous inline callbacks (e.g. .map(x => x + 1), or `success: function(res)`).
+        if not ident or ident in _ANON_CALLBACK_NAMES:
             return None
 
-    body_start = _find_body_start_byte(target_node, profile)
-    if body_start is not None and body_start > sig_start_byte:
-        sig_line = _collapse_signature(source_bytes, sig_start_byte, body_start)
-    else:
-        start_row = outer_node.start_point.row
-        sig_line = source_lines[start_row].strip().rstrip("{").strip() if start_row < len(source_lines) else ""
-
+    sig_line = _signature_line(node, target_node, sig_start_byte, source_bytes, source_lines, profile)
     if not sig_line:
         return None
-
     if not ident:
         ident = _extract_name_from_signature(sig_line, sym_type)
-
-    start_line = source_bytes[:sig_start_byte].count(b"\n") + 1
-    end_line = source_bytes[: outer_node.end_byte].count(b"\n") + 1
 
     return {
         "symbol_name": sig_line,
         "ident": ident,
         "symbol_type": sym_type,
-        "line_start": start_line,
-        "line_end": end_line,
+        "line_start": source_bytes[:sig_start_byte].count(b"\n") + 1,
+        "line_end": source_bytes[: node.end_byte].count(b"\n") + 1,
     }
 
 
@@ -282,7 +299,7 @@ def extract_file_symbols(
                 endpoint = ajax_m.group(1) or ajax_m.group(2) or ajax_m.group(3) or ajax_m.group(4)
                 line_offset = sanitized_js_text[: ajax_m.start()].count("\n")
                 symbols.append({
-                    "symbol_name": f"endpoint: {endpoint}",
+                    "symbol_name": f"{ENDPOINT_PREFIX}{endpoint}",
                     "ident": endpoint,
                     "symbol_type": "js_bridge",
                     "line_start": js_start_line + line_offset,
@@ -334,7 +351,7 @@ def match_symbols_for_slice(
             continue
 
         is_hit = False
-        if stype == "state_access" or name.startswith("endpoint: "):
+        if stype == "state_access" or name.startswith(ENDPOINT_PREFIX):
             is_hit = ident in raw_code or name in raw_code
         else:
             # Strict identifier boundary check (also rejects PHP '$ident' variable collisions for function names)

@@ -72,7 +72,8 @@ def test_l1_prompt_labels_context_and_caps_the_preview() -> None:
 
 def test_short_preview_is_kept_whole_and_can_be_omitted() -> None:
     _, user = build_l1_prompt(_packet(3))
-    assert "next_line_2();" in user and "[preview truncated]" not in user
+    assert "next_line_2();" in user
+    assert "[preview truncated]" not in user
     _, without = build_l1_prompt(_packet(3), include_peek=False)
     assert "next_line_0();" not in without
 
@@ -138,7 +139,8 @@ def test_copied_summaries_are_regenerated_without_context(tmp_path: Path) -> Non
         assert res["summary_retries"] > 0
         assert model.call_count == len(nodes) + res["summary_retries"]
         retry_prompts = [p for p in model.prompts if "// [Omitted]" in p]
-        assert retry_prompts and all("Previous Block Summaries (context only, describe other blocks):\nNone" in p for p in retry_prompts)
+        assert retry_prompts
+        assert all("Previous Block Summaries (context only, describe other blocks):\nNone" in p for p in retry_prompts)
     finally:
         db.close()
 

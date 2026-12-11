@@ -292,4 +292,5 @@ function process_catalog() {
     # Recursive definition of `recursive_walk` (lines 6-11) calls itself -> MUST be retained
     rec_code = "\n".join(php_src.decode("utf-8").splitlines()[5:11])
     matched_rec = match_symbols_for_slice(rec_code, php_syms, slice_line_start=6, slice_line_end=11)
-    assert len(matched_rec) == 1 and "recursive_walk" in matched_rec[0]
+    assert len(matched_rec) == 1
+    assert "recursive_walk" in matched_rec[0]

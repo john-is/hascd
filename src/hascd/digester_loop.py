@@ -32,6 +32,7 @@ PROMPT_FORMAT_VERSION = "3"  # 3: summary quality checks with one corrective ret
 # Local 7B-12B models on laptop hardware can need well over a minute for one long reply.
 DEFAULT_LLM_TIMEOUT = 300
 
+_THINK_OPEN = "<think>"
 _THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
 
@@ -39,10 +40,10 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECAS
 def extract_json_payload(raw_text: str) -> str:
     """Strip <think>...</think> reasoning chains and markdown fences to isolate the JSON object."""
     cleaned = _THINK_TAG_RE.sub("", raw_text or "").strip()
-    if "<think>" in cleaned.lower():
-        idx = cleaned.lower().find("<think>")
+    if _THINK_OPEN in cleaned.lower():
+        idx = cleaned.lower().find(_THINK_OPEN)
         before = cleaned[:idx].strip()
-        cleaned = before if "{" in before else cleaned[idx + len("<think>") :].strip()
+        cleaned = before if "{" in before else cleaned[idx + len(_THINK_OPEN) :].strip()
 
     fence_m = _JSON_FENCE_RE.search(cleaned)
     if fence_m:
@@ -311,12 +312,13 @@ class OpenAILLMClient:
                 method="POST",
             )
 
-            content_str: str | None = None
+            content_str = ""
             try:
                 with opener.open(req, timeout=self.timeout) as resp:
                     resp_data = json.loads(resp.read().decode("utf-8"))
                     content_str = resp_data["choices"][0]["message"]["content"] or ""
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, KeyError, json.JSONDecodeError) as net_err:
+            # OSError covers urllib's HTTPError/URLError and TimeoutError.
+            except (OSError, KeyError, json.JSONDecodeError) as net_err:
                 last_err = net_err
                 # Transient network/HTTP error: do NOT pollute messages with consecutive user turns
                 if attempt + 1 < self.max_attempts and self.retry_backoff > 0:
@@ -326,7 +328,7 @@ class OpenAILLMClient:
             try:
                 json_str = extract_json_payload(content_str)
                 return schema.model_validate_json(json_str)
-            except (ValidationError, json.JSONDecodeError, ValueError) as val_err:
+            except (ValidationError, ValueError) as val_err:  # ValueError includes json.JSONDecodeError
                 last_err = val_err
                 # Maintain strict alternating system -> user -> assistant -> user role sequence
                 messages.append({"role": "assistant", "content": content_str or "{}"})

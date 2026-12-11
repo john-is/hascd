@@ -217,7 +217,8 @@ def test_language_profile_determinism_and_full_pipeline(
         assert res["l1_misses"] == len(pkts1)
         assert res["max_level"] >= 2
         root = db.get_root_summary(res["snapshot_id"])
-        assert root is not None and root["is_root"] == 1
+        assert root is not None
+        assert root["is_root"] == 1
         db.verify_fts_integrity()
     finally:
         db.close()

@@ -350,9 +350,6 @@ def run_pipeline_with_incremental_cache(
         raise FileNotFoundError(f"Target source file not found: {file_path}")
 
     source_bytes = p.read_bytes()
-    # The root node spans the whole file, so every line (including a leading `<?php`, file header
-    # comments, or trailing comments outside any code block) resolves to at least the root.
-    file_line_count = max(1, source_bytes.count(b"\n") + (0 if source_bytes.endswith(b"\n") else 1))
     provenance = get_git_provenance(str(file_path))
 
     parser, profile = get_parser_and_profile(str(file_path), override_lang=override_lang)
@@ -389,7 +386,6 @@ def run_pipeline_with_incremental_cache(
 
     if already_complete and not force:
         root_node = db.get_root_summary(current_snap_id)
-        existing_max_level = db.get_max_level(current_snap_id)
         return {
             "l1_hits": len(slices),
             "l1_misses": 0,
@@ -397,7 +393,7 @@ def run_pipeline_with_incremental_cache(
             "higher_misses": 0,
             "summary_retries": 0,
             "unreliable_summaries": db.count_unreliable_nodes(current_snap_id),
-            "max_level": existing_max_level,
+            "max_level": db.get_max_level(current_snap_id),
             "snapshot_id": current_snap_id,
             "root_summary": root_node["summary_intent"] if root_node else "",
             "provenance": provenance,
@@ -431,7 +427,88 @@ def run_pipeline_with_incremental_cache(
         else db.get_latest_previous_snapshot(str(file_path), current_snap_id, generator_fingerprint=generator_fingerprint)
     )
 
-    def load_level_cache(level: int) -> dict[str, dict[str, Any]]:
+    run = _DigestRun(
+        db=db,
+        llm_client=llm_client,
+        snapshot_id=current_snap_id,
+        prev_snapshot_id=prev_snap_id,
+        provenance=provenance,
+        domain_hint=domain_hint,
+        max_prompt_tokens=max_prompt_tokens,
+        force=force,
+        # The root node spans the whole file, so every line (including a leading `<?php`, file header
+        # comments, or trailing comments outside any code block) resolves to at least the root.
+        file_line_count=max(1, source_bytes.count(b"\n") + (0 if source_bytes.endswith(b"\n") else 1)),
+    )
+
+    # Level 1, then Level 2 to Root Synthesis
+    current_level_items = run.digest_level1(packets)
+    curr_level = 2
+    while len(current_level_items) > 1:
+        current_level_items = run.digest_higher_level(current_level_items, curr_level)
+        curr_level += 1
+
+    if force:
+        db.prune_stale_nodes(current_snap_id, run.valid_block_ids)
+
+    root_node_info = db.get_root_summary(current_snap_id)
+    return {
+        **run.counts,
+        "unreliable_summaries": db.count_unreliable_nodes(current_snap_id),
+        "max_level": curr_level - 1,
+        "snapshot_id": current_snap_id,
+        "root_summary": root_node_info["summary_intent"] if root_node_info else "",
+        "provenance": provenance,
+        "language": profile.name,
+    }
+
+
+def _node_from_cache(cached: dict[str, Any], block_id: str, level: int, source_anchors: list[str]) -> DigestNode:
+    """Rebuild a DigestNode from a cached digest_nodes row under its new block id and anchors."""
+    return DigestNode(
+        block_id=block_id,
+        level=level,
+        source_anchors=source_anchors,
+        preconditions=json.loads(cached["preconditions_json"]),
+        inputs_and_state_reads=json.loads(cached["inputs_reads_json"]),
+        mutations_and_side_effects=json.loads(cached["mutations_effects_json"]),
+        cross_references=json.loads(cached["cross_refs_json"]),
+        summary_intent=cached["summary_intent"],
+    )
+
+
+class _DigestRun:
+    """One digest of one file snapshot: generates or reuses every node, level by level, and counts the work."""
+
+    def __init__(
+        self,
+        *,
+        db: DigestDatabase,
+        llm_client: LLMClient,
+        snapshot_id: int,
+        prev_snapshot_id: int | None,
+        provenance: dict[str, Any],
+        domain_hint: str,
+        max_prompt_tokens: int,
+        force: bool,
+        file_line_count: int,
+    ) -> None:
+        self.db = db
+        self.llm_client = llm_client
+        self.snapshot_id = snapshot_id
+        self.prev_snapshot_id = prev_snapshot_id
+        self.provenance = provenance
+        self.domain_hint = domain_hint
+        self.max_prompt_tokens = max_prompt_tokens
+        self.force = force
+        self.file_line_count = file_line_count
+        # Template-based clients (mock, static) repeat their wording by design; only real models' summaries
+        # are checked for defects (see summary_defects) and retried.
+        self.check_quality = not getattr(llm_client, "templated_summaries", False)
+        self.valid_block_ids: set[str] = set()
+        self.counts = {"l1_hits": 0, "l1_misses": 0, "higher_hits": 0, "higher_misses": 0, "summary_retries": 0}
+
+    def load_level_cache(self, level: int) -> dict[str, dict[str, Any]]:
         """Reusable nodes for `level`, keyed by content hash.
 
         Sources: the previous complete snapshot from the same generator (incremental re-digest), then the
@@ -439,248 +516,180 @@ def run_pipeline_with_incremental_cache(
         failed or was interrupted (resume). Nothing is reused under --force.
         """
         cache: dict[str, dict[str, Any]] = {}
-        if force:
+        if self.force:
             return cache
-        if prev_snap_id is not None:
-            for row in db.get_nodes_by_level(prev_snap_id, level):
+        if self.prev_snapshot_id is not None:
+            for row in self.db.get_nodes_by_level(self.prev_snapshot_id, level):
                 cache[row["content_hash"]] = row
-        for row in db.get_nodes_by_level(current_snap_id, level):
+        for row in self.db.get_nodes_by_level(self.snapshot_id, level):
             cache[row["content_hash"]] = row
         return cache
 
-    l1_cache = load_level_cache(1)
-
-    l1_hits = 0
-    l1_misses = 0
-    higher_hits = 0
-    higher_misses = 0
-    summary_retries = 0
-    # Template-based clients (mock, static) repeat their wording by design; only real models' summaries are
-    # checked for defects (see summary_defects) and retried.
-    check_quality = not getattr(llm_client, "templated_summaries", False)
-
-    # Level 1 Execution
-    current_l1_items: list[dict[str, Any]] = []
-    completed_l1_node_objects: list[DigestNode] = []
-    valid_block_ids: set[str] = set()
-
-    is_single_block_file = len(packets) == 1
-
-    def node_line_range(line_start: int, line_end: int, is_root: bool) -> tuple[int, int]:
+    def node_line_range(self, line_start: int, line_end: int, is_root: bool) -> tuple[int, int]:
         """Stored line range of a node: its children's span, or the whole file for the root."""
-        return (1, max(file_line_count, line_end)) if is_root else (line_start, line_end)
+        return (1, max(self.file_line_count, line_end)) if is_root else (line_start, line_end)
 
-    for packet in packets:
-        c_hash = packet.content_hash
-        valid_block_ids.add(packet.block_id)
+    # -- Level 1 ---------------------------------------------------------------------------------------------
 
-        if c_hash in l1_cache:
-            cached = l1_cache[c_hash]
-            node = DigestNode(
-                block_id=packet.block_id,
-                level=1,
-                source_anchors=[f"L{packet.line_start}-L{packet.line_end}"],
-                preconditions=json.loads(cached["preconditions_json"]),
-                inputs_and_state_reads=json.loads(cached["inputs_reads_json"]),
-                mutations_and_side_effects=json.loads(cached["mutations_effects_json"]),
-                cross_references=json.loads(cached["cross_refs_json"]),
-                summary_intent=cached["summary_intent"],
-            )
-
-            eff_commit = cached.get("last_modified_commit") or packet.last_modified_commit
-            eff_time = cached.get("last_modified_time") or packet.last_modified_time
-
-            db.save_digest_node(
-                current_snap_id,
-                node,
-                content_hash=c_hash,
-                line_start=node_line_range(packet.line_start, packet.line_end, is_single_block_file)[0],
-                line_end=node_line_range(packet.line_start, packet.line_end, is_single_block_file)[1],
-                last_commit=eff_commit,
-                last_time=eff_time,
-                is_root=is_single_block_file,
-                code_text=packet.raw_code,
-                quality_flags=_stored_flags(cached),
-            )
-            l1_hits += 1
-        else:
-            node, retries, unresolved = generate_l1_node(
-                llm_client,
-                packet,
-                domain_hint=domain_hint,
-                previous_nodes=completed_l1_node_objects[-2:],
-                max_prompt_tokens=max_prompt_tokens,
-                check_quality=check_quality,
-            )
-            summary_retries += retries
-            node.block_id = packet.block_id
-            node.level = 1
-            node.source_anchors = [f"L{packet.line_start}-L{packet.line_end}"]
-
-            eff_commit = packet.last_modified_commit
-            eff_time = packet.last_modified_time
-
-            db.save_digest_node(
-                current_snap_id,
-                node,
-                content_hash=c_hash,
-                line_start=node_line_range(packet.line_start, packet.line_end, is_single_block_file)[0],
-                line_end=node_line_range(packet.line_start, packet.line_end, is_single_block_file)[1],
-                last_commit=eff_commit,
-                last_time=eff_time,
-                is_root=is_single_block_file,
-                code_text=packet.raw_code,
-                quality_flags=unresolved,
-            )
-            l1_misses += 1
-
-        completed_l1_node_objects.append(node)
-        current_l1_items.append({
-            "block_id": node.block_id,
-            "level": 1,
-            "content_hash": c_hash,
-            "line_start": packet.line_start,
-            "line_end": packet.line_end,
-            "summary_intent": node.summary_intent,
-            "last_modified_commit": eff_commit,
-            "last_modified_time": eff_time,
-            "scope_path": packet.scope_path,
-            "boundary_key": c_hash,
-            "node": node,
-        })
-
-    # Level 2 to Root Synthesis
-    current_level_items = current_l1_items
-    curr_level = 2
-
-    while len(current_level_items) > 1:
-        lk_cache = load_level_cache(curr_level)
-
-        batches = plan_level_batches(current_level_items, curr_level)
-        next_level_items: list[dict[str, Any]] = []
-        is_next_root = len(batches) == 1
-
-        for b_idx, batch in enumerate(batches, start=1):
-            target_id = f"L{curr_level}_B{b_idx:03d}"
-            valid_block_ids.add(target_id)
-
-            p_hash = compute_batch_hash(batch, is_root=is_next_root)
-            b_line_start, b_line_end = node_line_range(
-                min(c["line_start"] for c in batch), max(c["line_end"] for c in batch), is_next_root
-            )
-            child_ids = [c["block_id"] for c in batch]
-            batch_commit, batch_time = _select_latest_provenance(
-                batch,
-                provenance["git_commit_hash"],
-                provenance["git_commit_time"],
-            )
-
-            if p_hash in lk_cache:
-                cached = lk_cache[p_hash]
-                node = DigestNode(
-                    block_id=target_id,
-                    level=curr_level,
-                    source_anchors=child_ids,
-                    preconditions=json.loads(cached["preconditions_json"]),
-                    inputs_and_state_reads=json.loads(cached["inputs_reads_json"]),
-                    mutations_and_side_effects=json.loads(cached["mutations_effects_json"]),
-                    cross_references=json.loads(cached["cross_refs_json"]),
-                    summary_intent=cached["summary_intent"],
-                )
-                eff_commit = cached.get("last_modified_commit") or batch_commit
-                eff_time = cached.get("last_modified_time") or batch_time
-                db.save_digest_node(
-                    current_snap_id,
-                    node,
-                    content_hash=p_hash,
-                    line_start=b_line_start,
-                    line_end=b_line_end,
-                    last_commit=eff_commit,
-                    last_time=eff_time,
-                    is_root=is_next_root,
-                    quality_flags=_stored_flags(cached),
-                )
-                higher_hits += 1
-            else:
-                prev_summary = next_level_items[-1]["summary_intent"] if next_level_items else ""
-                if b_idx < len(batches):
-                    next_batch = batches[b_idx]
-                    forth_summary = "; ".join(
-                        f"{c['block_id']}: {c['summary_intent']}"
-                        for c in next_batch
-                        if c.get("summary_intent")
-                    )[:360]
-                else:
-                    forth_summary = ""
-
-                node, retries, unresolved = generate_higher_node(
-                    llm_client,
-                    target_id=target_id,
-                    level=curr_level,
-                    child_nodes=[c["node"] for c in batch],
-                    domain_hint=domain_hint,
-                    previous_summary=prev_summary,
-                    forthcoming_summary=forth_summary,
-                    context=[prev_summary] + [
-                        c.get("summary_intent", "") for c in (batches[b_idx] if b_idx < len(batches) else [])
-                    ],
-                    max_prompt_tokens=max_prompt_tokens,
-                    check_quality=check_quality,
-                    is_root=is_next_root,
-                )
-                summary_retries += retries
-                node.block_id = target_id
-                node.level = curr_level
-                node.source_anchors = child_ids
-
-                eff_commit = batch_commit
-                eff_time = batch_time
-
-                db.save_digest_node(
-                    current_snap_id,
-                    node,
-                    content_hash=p_hash,
-                    line_start=b_line_start,
-                    line_end=b_line_end,
-                    last_commit=eff_commit,
-                    last_time=eff_time,
-                    is_root=is_next_root,
-                    quality_flags=unresolved,
-                )
-                higher_misses += 1
-
-            next_level_items.append({
-                "block_id": target_id,
-                "level": curr_level,
-                "content_hash": p_hash,
-                "line_start": b_line_start,
-                "line_end": b_line_end,
+    def digest_level1(self, packets: list[SlicePacket]) -> list[dict[str, Any]]:
+        """Digest every slice (from cache or the LLM) and return the Level 1 items for batching."""
+        l1_cache = self.load_level_cache(1)
+        is_single_block_file = len(packets) == 1
+        items: list[dict[str, Any]] = []
+        completed: list[DigestNode] = []
+        for packet in packets:
+            self.valid_block_ids.add(packet.block_id)
+            node, eff_commit, eff_time = self._digest_packet(packet, l1_cache, completed[-2:], is_single_block_file)
+            completed.append(node)
+            items.append({
+                "block_id": node.block_id,
+                "level": 1,
+                "content_hash": packet.content_hash,
+                "line_start": packet.line_start,
+                "line_end": packet.line_end,
                 "summary_intent": node.summary_intent,
                 "last_modified_commit": eff_commit,
                 "last_modified_time": eff_time,
-                "boundary_key": batch[-1].get("boundary_key") or batch[-1]["content_hash"],
+                "scope_path": packet.scope_path,
+                "boundary_key": packet.content_hash,
                 "node": node,
             })
+        return items
 
-        current_level_items = next_level_items
-        curr_level += 1
+    def _digest_packet(
+        self,
+        packet: SlicePacket,
+        l1_cache: dict[str, dict[str, Any]],
+        previous_nodes: list[DigestNode],
+        is_root: bool,
+    ) -> tuple[DigestNode, str, str]:
+        """Reuse or generate one slice's node, save it, and return it with its effective (commit, time)."""
+        anchors = [f"L{packet.line_start}-L{packet.line_end}"]
+        cached = l1_cache.get(packet.content_hash)
+        if cached is not None:
+            node = _node_from_cache(cached, packet.block_id, 1, anchors)
+            eff_commit = cached.get("last_modified_commit") or packet.last_modified_commit
+            eff_time = cached.get("last_modified_time") or packet.last_modified_time
+            flags = _stored_flags(cached)
+            self.counts["l1_hits"] += 1
+        else:
+            node, retries, flags = generate_l1_node(
+                self.llm_client,
+                packet,
+                domain_hint=self.domain_hint,
+                previous_nodes=previous_nodes,
+                max_prompt_tokens=self.max_prompt_tokens,
+                check_quality=self.check_quality,
+            )
+            self.counts["summary_retries"] += retries
+            node.block_id = packet.block_id
+            node.level = 1
+            node.source_anchors = anchors
+            eff_commit = packet.last_modified_commit
+            eff_time = packet.last_modified_time
+            self.counts["l1_misses"] += 1
 
-    if force:
-        db.prune_stale_nodes(current_snap_id, valid_block_ids)
+        line_start, line_end = self.node_line_range(packet.line_start, packet.line_end, is_root)
+        self.db.save_digest_node(
+            self.snapshot_id,
+            node,
+            content_hash=packet.content_hash,
+            line_start=line_start,
+            line_end=line_end,
+            last_commit=eff_commit,
+            last_time=eff_time,
+            is_root=is_root,
+            code_text=packet.raw_code,
+            quality_flags=flags,
+        )
+        return node, eff_commit, eff_time
 
-    root_node_info = db.get_root_summary(current_snap_id)
-    root_summary = root_node_info["summary_intent"] if root_node_info else ""
+    # -- Level 2 and above -------------------------------------------------------------------------------------
 
-    return {
-        "l1_hits": l1_hits,
-        "l1_misses": l1_misses,
-        "higher_hits": higher_hits,
-        "higher_misses": higher_misses,
-        "summary_retries": summary_retries,
-        "unreliable_summaries": db.count_unreliable_nodes(current_snap_id),
-        "max_level": curr_level - 1,
-        "snapshot_id": current_snap_id,
-        "root_summary": root_summary,
-        "provenance": provenance,
-        "language": profile.name,
-    }
+    def digest_higher_level(self, items: list[dict[str, Any]], level: int) -> list[dict[str, Any]]:
+        """Batch one level's items and digest each batch into a node of `level`; return the new items."""
+        cache = self.load_level_cache(level)
+        batches = plan_level_batches(items, level)
+        is_root = len(batches) == 1
+        next_items: list[dict[str, Any]] = []
+        for b_idx, batch in enumerate(batches, start=1):
+            next_batch = batches[b_idx] if b_idx < len(batches) else []
+            prev_summary = next_items[-1]["summary_intent"] if next_items else ""
+            next_items.append(self._digest_batch(batch, f"L{level}_B{b_idx:03d}", level, is_root, cache, prev_summary, next_batch))
+        return next_items
+
+    def _digest_batch(
+        self,
+        batch: list[dict[str, Any]],
+        target_id: str,
+        level: int,
+        is_root: bool,
+        cache: dict[str, dict[str, Any]],
+        prev_summary: str,
+        next_batch: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Reuse or generate the parent node of one batch, save it, and return it as an item of `level`."""
+        self.valid_block_ids.add(target_id)
+        p_hash = compute_batch_hash(batch, is_root=is_root)
+        line_start, line_end = self.node_line_range(
+            min(c["line_start"] for c in batch), max(c["line_end"] for c in batch), is_root
+        )
+        child_ids = [c["block_id"] for c in batch]
+        batch_commit, batch_time = _select_latest_provenance(
+            batch, self.provenance["git_commit_hash"], self.provenance["git_commit_time"]
+        )
+
+        cached = cache.get(p_hash)
+        if cached is not None:
+            node = _node_from_cache(cached, target_id, level, child_ids)
+            eff_commit = cached.get("last_modified_commit") or batch_commit
+            eff_time = cached.get("last_modified_time") or batch_time
+            flags = _stored_flags(cached)
+            self.counts["higher_hits"] += 1
+        else:
+            forth_summary = "; ".join(
+                f"{c['block_id']}: {c['summary_intent']}" for c in next_batch if c.get("summary_intent")
+            )[:360]
+            node, retries, flags = generate_higher_node(
+                self.llm_client,
+                target_id=target_id,
+                level=level,
+                child_nodes=[c["node"] for c in batch],
+                domain_hint=self.domain_hint,
+                previous_summary=prev_summary,
+                forthcoming_summary=forth_summary,
+                context=[prev_summary] + [c.get("summary_intent", "") for c in next_batch],
+                max_prompt_tokens=self.max_prompt_tokens,
+                check_quality=self.check_quality,
+                is_root=is_root,
+            )
+            self.counts["summary_retries"] += retries
+            node.block_id = target_id
+            node.level = level
+            node.source_anchors = child_ids
+            eff_commit, eff_time = batch_commit, batch_time
+            self.counts["higher_misses"] += 1
+
+        self.db.save_digest_node(
+            self.snapshot_id,
+            node,
+            content_hash=p_hash,
+            line_start=line_start,
+            line_end=line_end,
+            last_commit=eff_commit,
+            last_time=eff_time,
+            is_root=is_root,
+            quality_flags=flags,
+        )
+        return {
+            "block_id": target_id,
+            "level": level,
+            "content_hash": p_hash,
+            "line_start": line_start,
+            "line_end": line_end,
+            "summary_intent": node.summary_intent,
+            "last_modified_commit": eff_commit,
+            "last_modified_time": eff_time,
+            "boundary_key": batch[-1].get("boundary_key") or batch[-1]["content_hash"],
+            "node": node,
+        }

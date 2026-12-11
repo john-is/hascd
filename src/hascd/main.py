@@ -34,6 +34,10 @@ from hascd.symbol_indexer import extract_file_symbols
 
 DEFAULT_DB_PATH = ".generated/hascd/code_digests.sqlite"
 SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".generated", "dist", "build", ".pytest_cache"}
+DB_HELP = "Path to SQLite database"
+FILE_HELP = "Target file path"
+# Directory digests skip files shorter than this unless --min-lines says otherwise.
+DEFAULT_DIR_MIN_LINES = 300
 SUBCOMMANDS = {"digest", "overview", "inspect", "line", "search", "symbols"}
 
 
@@ -218,7 +222,12 @@ def _cmd_digest(args: argparse.Namespace) -> int:
         print(f"Error: target path not found: {target_str}", file=sys.stderr)
         return 1
 
-    eff_min_lines = args.min_lines if args.min_lines is not None else (300 if target_path.is_dir() else 0)
+    if args.min_lines is not None:
+        eff_min_lines = args.min_lines
+    elif target_path.is_dir():
+        eff_min_lines = DEFAULT_DIR_MIN_LINES
+    else:
+        eff_min_lines = 0
     files = _discover_target_files(target_path, min_lines=eff_min_lines, override_lang=args.lang)
     if not files:
         print(f"No qualifying source files (>= {eff_min_lines} lines) found under: {target_str}")
@@ -521,10 +530,10 @@ def _add_digest_arguments(p: argparse.ArgumentParser, legacy_mode: bool = False)
         p.add_argument("path", nargs="?", help="Target source file or directory to digest")
     p.add_argument("--file", required=legacy_mode, help="Path to target source file to digest")
     p.add_argument("--lang", choices=lang_choices, help="Override language profile")
-    p.add_argument("--db", default=_resolve_default_db(), help=f"Path to SQLite database (default: {DEFAULT_DB_PATH})")
+    p.add_argument("--db", default=_resolve_default_db(), help=f"{DB_HELP} (default: {DEFAULT_DB_PATH})")
     p.add_argument("--hint", default="", help="Optional 1-2 sentence domain compass hint")
     p.add_argument("--max-active-tokens", type=int, default=900, help="Maximum tokens per active CST slice")
-    p.add_argument("--min-lines", type=int, default=None, help="Minimum file line count when digesting a directory (default: 300)")
+    p.add_argument("--min-lines", type=int, default=None, help=f"Minimum file line count when digesting a directory (default: {DEFAULT_DIR_MIN_LINES})")
     p.add_argument("--ollama", action="store_true", help=f"Use local Ollama endpoint ({DEFAULT_OLLAMA_URL})")
     p.add_argument("--llm-url", default=None, help="OpenAI-compatible chat completions URL")
     p.add_argument("--llm-model", default=None, help="LLM model name")
@@ -560,33 +569,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # 2. overview
     p_overview = subparsers.add_parser("overview", help="Show digested repository index or top-level summary of a file")
     p_overview.add_argument("file", nargs="?", help="Optional file path to summarize")
-    p_overview.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+    p_overview.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     # 3. inspect
     p_inspect = subparsers.add_parser("inspect", help="Drill down into a specific block ID and its direct children")
-    p_inspect.add_argument("file", help="Target file path")
+    p_inspect.add_argument("file", help=FILE_HELP)
     p_inspect.add_argument("block_id", help="Block ID (e.g. L3_B001, L2_B002, L1_B005)")
-    p_inspect.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+    p_inspect.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     # 4. line
     p_line = subparsers.add_parser("line", help="Trace bottom-up L1 -> Root business intent and Git provenance for a line")
-    p_line.add_argument("file", help="Target file path")
+    p_line.add_argument("file", help=FILE_HELP)
     p_line.add_argument("line_number", type=int, help="1-based source line number")
-    p_line.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+    p_line.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     # 5. search
     p_search = subparsers.add_parser("search", help="Search digested intents, state reads, mutations, and cross-refs via FTS5")
     p_search.add_argument("query", help="Search query terms, state variables, or endpoint paths")
     p_search.add_argument("--file", default=None, help="Optional file filter")
     p_search.add_argument("--limit", type=int, default=8, help="Maximum hits to return (default: 8)")
-    p_search.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+    p_search.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     # 6. symbols
     p_symbols = subparsers.add_parser("symbols", help="Extract or query static symbols and cross-language JS/AJAX bridges")
-    p_symbols.add_argument("file", help="Target file path")
+    p_symbols.add_argument("file", help=FILE_HELP)
     p_symbols.add_argument("--type", choices=["function", "class", "state_access", "js_bridge"], default=None, help="Filter by symbol type")
     p_symbols.add_argument("--lang", choices=sorted(PROFILES.keys()), default=None, help="Override language profile")
-    p_symbols.add_argument("--db", default=_resolve_default_db(), help="Path to SQLite database")
+    p_symbols.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
 
     return parser
 

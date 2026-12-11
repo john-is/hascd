@@ -178,7 +178,8 @@ def test_idempotent_reruns_preserve_symbol_count_and_true_max_level(tmp_path: Pa
         r2 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)
         r3 = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=18)
 
-        assert r2["snapshot_id"] == snap_id and r3["snapshot_id"] == snap_id
+        assert r2["snapshot_id"] == snap_id
+        assert r3["snapshot_id"] == snap_id
         assert r2["max_level"] == true_max_lvl, f"Expected cached max_level={true_max_lvl}, got {r2['max_level']}"
         assert r3["max_level"] == true_max_lvl
         assert len(db.get_file_symbols(snap_id)) == sym_count_1, "file_symbols duplicated on idempotent rerun!"

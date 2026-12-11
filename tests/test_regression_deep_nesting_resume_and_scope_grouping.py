@@ -119,8 +119,9 @@ def test_rerun_resumes_without_repeating_finished_llm_calls(tmp_path: Path, phas
 
     db = DigestDatabase(str(tmp_path / "d.sqlite"))
     try:
+        failing, src_path = _FailingMock(fail_after), str(src)
         with pytest.raises(RuntimeError):
-            run_pipeline_with_incremental_cache(str(src), db, _FailingMock(fail_after), max_active_tokens=120)
+            run_pipeline_with_incremental_cache(src_path, db, failing, max_active_tokens=120)
 
         resumed = MockLLMClient()
         res = run_pipeline_with_incremental_cache(str(src), db, resumed, max_active_tokens=120)
@@ -162,9 +163,12 @@ def test_directory_digest_continues_after_a_failing_file(tmp_path: Path, capsys:
     rc = main(["digest", str(work), "--min-lines", "1", "--static-only", "--db", str(tmp_path / "d.sqlite")])
     out, err = capsys.readouterr()
     assert rc == 1
-    assert "c_orders.php" in out and "HASCD Code Digestion Report" in out
-    assert "Error digesting" in err and "a_down.php" in err
-    assert "Skipped" in err and "b_comments_only.py" in err
+    assert "c_orders.php" in out
+    assert "HASCD Code Digestion Report" in out
+    assert "Error digesting" in err
+    assert "a_down.php" in err
+    assert "Skipped" in err
+    assert "b_comments_only.py" in err
     assert "Digested 1 of 3 file(s); 1 failed, 1 skipped (no code)." in err
     assert "rerun the same command to resume" in err  # an LLM failure is worth retrying
 
@@ -190,7 +194,8 @@ def test_comment_only_files_in_a_directory_are_skipped_not_failures(
     err = capsys.readouterr().err
     assert rc == 0
     assert "Digested 1 of 2 file(s); 1 skipped (no code)." in err
-    assert "Error" not in err and "resume" not in err
+    assert "Error" not in err
+    assert "resume" not in err
 
 
 def test_explicit_comment_only_file_is_an_error_without_resume_hint(
@@ -200,7 +205,8 @@ def test_explicit_comment_only_file_is_an_error_without_resume_hint(
     bad.write_text("# x\n", encoding="utf-8")
     assert main(["digest", str(bad), "--static-only", "--db", str(tmp_path / "d.sqlite")]) == 1
     err = capsys.readouterr().err
-    assert "no code to digest" in err and "resume" not in err
+    assert "no code to digest" in err
+    assert "resume" not in err
 
 
 def test_input_errors_do_not_suggest_resuming(
@@ -212,7 +218,8 @@ def test_input_errors_do_not_suggest_resuming(
     monkeypatch.setattr(hascd_main, "run_pipeline_with_incremental_cache", unparseable)
     assert main(["digest", str(FIXTURE), "--static-only", "--db", str(tmp_path / "d.sqlite")]) == 1
     err = capsys.readouterr().err
-    assert "Error digesting" in err and "resume" not in err
+    assert "Error digesting" in err
+    assert "resume" not in err
 
 
 def test_static_summaries_ignore_fold_markers(tmp_path: Path) -> None:
@@ -360,7 +367,8 @@ def test_random_edits_redigest_close_to_the_minimum_on_average(tmp_path: Path) -
 def test_line_drift_redigests_nothing(tmp_path: Path) -> None:
     base = _functions(40)
     res = _redigest(tmp_path, base, ["# new header\n# comment\n\n", *base])
-    assert res["l1_misses"] == 0 and res["higher_misses"] == 0
+    assert res["l1_misses"] == 0
+    assert res["higher_misses"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +387,13 @@ def test_every_line_reaches_the_root_without_skipped_levels(tmp_path: Path, max_
         sid = res["snapshot_id"]
         top = db.get_max_level(sid)
         root = db.get_root_summary(sid)
+        assert root is not None
         # Previously the root spanned only its children (L6-L182), so the `<?php` header lines had no node at all.
         assert (root["line_start"], root["line_end"]) == (1, n_lines)
         for line in range(1, n_lines + 1):
             levels = sorted({n["level"] for n in db.find_nodes_by_line(sid, line)})
-            assert levels and levels == list(range(levels[0], top + 1)), f"line {line}: levels {levels}"
+            assert levels, f"line {line}: levels {levels}"
+            assert levels == list(range(levels[0], top + 1)), f"line {line}: levels {levels}"
             assert levels[-1] == top
     finally:
         db.close()
@@ -396,7 +406,9 @@ def test_single_block_file_root_spans_the_whole_file(tmp_path: Path) -> None:
     try:
         res = run_pipeline_with_incremental_cache(str(src), db, MockLLMClient(), max_active_tokens=900)
         root = db.get_root_summary(res["snapshot_id"])
-        assert root["level"] == 1 and (root["line_start"], root["line_end"]) == (1, 6)
+        assert root is not None
+        assert root["level"] == 1
+        assert (root["line_start"], root["line_end"]) == (1, 6)
         assert [n["block_id"] for n in db.find_nodes_by_line(res["snapshot_id"], 6)] == [root["block_id"]]
     finally:
         db.close()
@@ -411,7 +423,8 @@ def test_line_command_explains_gap_and_shared_lines(tmp_path: Path, capsys: pyte
 
     assert main(["line", str(src), "1", "--db", db_path]) == 0
     out = capsys.readouterr().out
-    assert "[ROOT]" in out and "no Level 1 block contains line 1" in out
+    assert "[ROOT]" in out
+    assert "no Level 1 block contains line 1" in out
 
     db = DigestDatabase(db_path)
     try:

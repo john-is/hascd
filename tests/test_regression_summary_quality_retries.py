@@ -200,7 +200,8 @@ def test_a_retry_that_is_no_better_is_still_bounded_to_one(tmp_path: Path) -> No
 
 def test_retry_note_names_every_defect() -> None:
     note = retry_note(["restates_children", "echoes_prompt"])
-    assert "listed or copied" in note and "repeated wording" in note
+    assert "listed or copied" in note
+    assert "repeated wording" in note
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +219,8 @@ def test_root_is_written_with_the_whole_file_prompt(tmp_path: Path) -> None:
     root_calls = [sys_p for sys_p, u in first_calls if f"Level: {root_level}\n" in u]
     mid_calls = [sys_p for sys_p, u in first_calls if re.search(r"^Level: [2-9]$", u, re.MULTILINE) and f"Level: {root_level}\n" not in u]
     assert root_calls == [SYSTEM_PROMPT_ROOT]
-    assert mid_calls and set(mid_calls) == {SYSTEM_PROMPT_L2_PLUS}
+    assert mid_calls
+    assert set(mid_calls) == {SYSTEM_PROMPT_L2_PLUS}
 
 
 def test_root_never_shares_a_cache_key_with_a_non_root_parent() -> None:

@@ -142,7 +142,7 @@ def test_openai_client_thinking_strip_alternating_roles_and_network_retry() -> N
             else:
                 self.wfile.write(b'{"error": "service unavailable"}')
 
-        def log_message(self, fmt: str, *args: Any) -> None:
+        def log_message(self, format: str, *args: Any) -> None:  # silence request logging; name must match the base
             return
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockServerHandler)

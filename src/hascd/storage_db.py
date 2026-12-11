@@ -535,7 +535,9 @@ COMMIT;
                     generator_identity,
                 ),
             )
-            return int(cur.lastrowid), False
+            if cur.lastrowid is None:  # sqlite3 always sets it after a successful single-row INSERT
+                raise RuntimeError(f"Inserting a snapshot for {file_path!r} returned no row id")
+            return cur.lastrowid, False
 
     def get_latest_previous_snapshot(
         self,
