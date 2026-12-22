@@ -12,9 +12,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from hascd.ast_slicer import SlicePacket, estimate_tokens
 from hascd.storage_db import STATIC_ONLY_GENERATOR_IDENTITY, DigestNode
@@ -27,7 +29,7 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5-coder:7b"
 # Bump whenever the user-prompt layout or token-gate trimming logic changes in a way that alters LLM output.
 # (System prompt text is hashed automatically into the generator fingerprint.)
 # tests/test_regression_digest_versions_golden.py fails until this is bumped after such a change.
-PROMPT_FORMAT_VERSION = "3"  # 3: summary quality checks with one corrective retry; root has its own prompt
+PROMPT_FORMAT_VERSION = "6"  # 6: L1 prompt lists the deciding values; lacks_specifics flagged, not retried
 
 # Local 7B-12B models on laptop hardware can need well over a minute for one long reply.
 DEFAULT_LLM_TIMEOUT = 300
@@ -250,6 +252,45 @@ class StaticOnlyLLMClient:
         )
 
 
+@dataclass
+class LLMUsage:
+    """What LLM calls cost: requests sent (validation retries included), tokens in and out, wall-clock seconds."""
+
+    calls: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    seconds: float = 0.0
+
+    def add(self, prompt_tokens: int, completion_tokens: int, seconds: float) -> None:
+        self.calls += 1
+        self.prompt_tokens += prompt_tokens
+        self.completion_tokens += completion_tokens
+        self.seconds += seconds
+
+    def minus(self, earlier: LLMUsage) -> LLMUsage:
+        return LLMUsage(
+            self.calls - earlier.calls,
+            self.prompt_tokens - earlier.prompt_tokens,
+            self.completion_tokens - earlier.completion_tokens,
+            self.seconds - earlier.seconds,
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "seconds": round(self.seconds, 1)}
+
+
+# Kinds of LLM call that usage is reported for.
+USAGE_KINDS = ("draft", "review")
+
+
+def usage_snapshot(llm_client: object) -> dict[str, LLMUsage]:
+    """A copy of a client's usage per kind of call (empty for clients that do not record usage)."""
+    usage = getattr(llm_client, "usage", None)
+    if not isinstance(usage, dict):
+        return {}
+    return {k: LLMUsage(**asdict(v)) for k, v in usage.items()}
+
+
 class OpenAILLMClient:
     """OpenAI-compatible client for local 7B-12B LLMs (Ollama, llama.cpp, vLLM) & Thinking models."""
 
@@ -268,6 +309,7 @@ class OpenAILLMClient:
         self.api_key = api_key or os.environ.get("HASCD_LLM_API_KEY") or "EMPTY"
         self.max_attempts = max(1, max_attempts)
         self.retry_backoff = max(0.0, retry_backoff)
+        self.usage: dict[str, LLMUsage] = {k: LLMUsage() for k in USAGE_KINDS}
 
     @property
     def cache_identity(self) -> str:
@@ -278,12 +320,14 @@ class OpenAILLMClient:
         self,
         system_prompt: str,
         user_prompt: str,
-        schema: type[DigestNode] = DigestNode,
-    ) -> DigestNode:
+        schema: type[Any] = DigestNode,
+    ) -> Any:
+        """Send one chat and validate the reply against schema; usage is recorded per kind of call."""
         messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
+        usage = self.usage["review" if system_prompt == SYSTEM_PROMPT_REVIEW else "draft"]
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
@@ -304,6 +348,8 @@ class OpenAILLMClient:
                 "response_format": {"type": "json_object"},
                 "temperature": 0.1,
                 "max_tokens": 1200,
+                # Thinking uses up max_tokens before the JSON is complete. Only sent to Ollama: others may reject it.
+                **({"reasoning_effort": "none"} if ":11434" in self.base_url else {}),
             }
             req = urllib.request.Request(
                 self.base_url,
@@ -313,10 +359,17 @@ class OpenAILLMClient:
             )
 
             content_str = ""
+            started = time.monotonic()
             try:
                 with opener.open(req, timeout=self.timeout) as resp:
                     resp_data = json.loads(resp.read().decode("utf-8"))
                     content_str = resp_data["choices"][0]["message"]["content"] or ""
+                    tokens = resp_data.get("usage") or {}
+                    usage.add(
+                        int(tokens.get("prompt_tokens") or 0),
+                        int(tokens.get("completion_tokens") or 0),
+                        time.monotonic() - started,
+                    )
             # OSError covers urllib's HTTPError/URLError and TimeoutError.
             except (OSError, KeyError, json.JSONDecodeError) as net_err:
                 last_err = net_err
@@ -353,71 +406,46 @@ class OpenAILLMClient:
 # more invites the model to describe code that is not in the active block.
 PEEK_MAX_LINES = 4
 
-SYSTEM_PROMPT_L1 = """You are an expert static analysis engine for legacy and monolithic code.
-You analyze a single active code block in the context of its AST scope spine and static symbols.
-You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
-{
-  "block_id": "string",
-  "level": 1,
-  "source_anchors": ["L<start>-L<end>"],
-  "preconditions": ["ancestor scope/branch conditions"],
-  "inputs_and_state_reads": ["superglobals, env vars, globals, db reads, or params"],
-  "mutations_and_side_effects": ["db writes, echoed output, returns, state changes"],
-  "cross_references": ["called functions, scripts, endpoints"],
-  "summary_intent": "1-2 sentences on what ONLY the active block does, naming its concrete values."
-}
-Rules:
-- Describe ONLY the code between ACTIVE BLOCK START and ACTIVE BLOCK END. The AST spine, the NEXT BLOCK
-  PREVIEW and the previous block summaries are context only: never attribute their code or behavior to this block.
-- In summary_intent, name the concrete values that decide behavior: thresholds, rates, status codes,
-  string keys, endpoints and called functions.
-Do NOT include markdown fences, comments, nested objects, or lengthy <think> blocks."""
+# Prompts are kept short (about 200 tokens each): small local models follow a few plain rules better than a
+# long list. Each user prompt also ends with a one-line task, right after the code it refers to.
 
-SYSTEM_PROMPT_L2_PLUS = """You are an expert software architect. You are given the summaries of consecutive child blocks of one
-source file, and you write the summary of the parent block that contains all of them.
-You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
-{
-  "block_id": "string",
-  "level": <level_number>,
-  "source_anchors": ["child_block_ids"],
-  "preconditions": ["inherited or aggregated conditions"],
-  "inputs_and_state_reads": ["aggregated inputs and state reads"],
-  "mutations_and_side_effects": ["aggregated mutations and effects"],
-  "cross_references": ["aggregated external references"],
-  "summary_intent": "1-2 sentences stating the one purpose the active child blocks serve together."
-}
-Rules:
-- Do NOT list or copy the child summaries. Work out what the children accomplish together and state that.
-  Level 2: the workflow they implement. Level 3 and above: the responsibility of this part of the file.
-- Example. Children: "Reads the cart total from the session." / "Applies a 10% discount above 100 EUR." /
-  "Writes the invoice row." Bad: "Reads the cart total, applies a discount, and writes the invoice row."
+_JSON_SHAPE = """{{"block_id": "{block_id}", "level": {level}, "source_anchors": [{anchors}],
+ "preconditions": [], "inputs_and_state_reads": [], "mutations_and_side_effects": [],
+ "cross_references": [], "summary_intent": ""}}"""
+
+_LIST_RULE_L1 = """- List items are exact names or short code-like phrases, e.g. "$_POST['total']",
+  "UPDATE orders SET status = 'PAID'", "send_invoice()". Use [] when there is nothing; never filler like
+  "none" or vague labels like "user data"."""
+
+_LIST_RULE_HIGHER = """- Lists: the most important exact items from the blocks (names, keys, endpoints, values), at most
+  8 each. Never vague labels like "user data" or "session variables"; use [] when there is nothing."""
+
+SYSTEM_PROMPT_L1 = f"""You summarize one block of source code for a code index. Reply with one flat JSON object:
+{_JSON_SHAPE.format(block_id="...", level=1, anchors='"L<start>-L<end>"')}
+- summary_intent: 1-2 sentences on what the block does, naming the values that decide its behavior
+  (amounts, rates, limits, keys, statuses, endpoints).
+- preconditions: conditions that must hold to reach the block. inputs_and_state_reads: what it reads.
+  mutations_and_side_effects: what it writes, outputs or returns. cross_references: what it calls.
+{_LIST_RULE_L1}
+- Describe only the code between ACTIVE BLOCK START and ACTIVE BLOCK END. Everything else is context."""
+
+SYSTEM_PROMPT_L2_PLUS = f"""You summarize one part of a source file from the summaries of its blocks. Reply with one flat JSON object:
+{_JSON_SHAPE.format(block_id="...", level="<level>", anchors='"<child block IDs>"')}
+- summary_intent: 1-2 sentences on the one job the blocks do together (level 2: the workflow; level 3 and
+  up: the responsibility of this part of the file), with its key rules and values. Do not go block by block.
+  Bad: "Reads the cart total, applies a discount, and writes the invoice row."
   Good: "Checks out a cart, granting a 10% discount on orders above 100 EUR."
-- Summarize ONLY the Active Child Blocks. The Previous Batch Summary and Forthcoming Sibling Summary describe
-  OTHER parts of the file: use them only for continuity and never repeat or paraphrase them.
-- Name the key business rules with their concrete values (thresholds, statuses, endpoints).
-Do NOT include markdown fences, comments, nested objects, or lengthy <think> blocks."""
+{_LIST_RULE_HIGHER}
+- The previous and forthcoming summaries describe other parts of the file: do not describe them."""
 
-
-SYSTEM_PROMPT_ROOT = """You are an expert software architect. You are given the summaries of the top-level parts of one source
-file, and you write the summary of the whole file: what it is responsible for in the system it belongs to.
-You MUST output ONLY a valid flat JSON object conforming exactly to this schema:
-{
-  "block_id": "string",
-  "level": <level_number>,
-  "source_anchors": ["child_block_ids"],
-  "preconditions": ["conditions under which the file's behavior applies"],
-  "inputs_and_state_reads": ["the file's main inputs and state reads"],
-  "mutations_and_side_effects": ["the file's main mutations and effects"],
-  "cross_references": ["the file's main external references"],
-  "summary_intent": "1-2 sentences naming the file's single responsibility, not the steps that carry it out."
-}
-Rules:
-- Do NOT list the parts or their activities. Name the one responsibility that explains why the file exists,
-  then at most the one or two rules that matter most to it.
-- Example. Parts: "Validates the cart and applies discounts." / "Charges the card through the payment
-  gateway." / "Emails the receipt and updates stock." Bad: "Validates the cart, charges the card, and emails
-  the receipt." Good: "Implements the web shop's checkout, turning a cart into a paid, confirmed order."
-Do NOT include markdown fences, comments, nested objects, or lengthy <think> blocks."""
+SYSTEM_PROMPT_ROOT = f"""You state the responsibility of a whole source file from the summaries of its top-level parts. Reply with
+one flat JSON object:
+{_JSON_SHAPE.format(block_id="...", level="<level>", anchors='"<child block IDs>"')}
+- summary_intent: 1-2 sentences naming the one responsibility the file has in its system, plus at most the
+  one or two rules that matter most. Do not list the parts.
+  Bad: "Validates the cart, charges the card, and emails the receipt."
+  Good: "Implements the web shop's checkout, turning a cart into a paid, confirmed order."
+{_LIST_RULE_HIGHER}"""
 
 # Plain-language meaning of each summary_defects key, shown to users for nodes whose defect survived the retry.
 DEFECT_LABELS = {
@@ -425,6 +453,8 @@ DEFECT_LABELS = {
     "restates_children": "lists or copies its parts instead of summarizing them",
     "echoes_prompt": "repeats the prompt's wording",
     "names_block_id": "looks like template output, not a description",
+    "lacks_specifics": "names none of the values that decide the block's behavior",
+    "vague_items": "lists vague labels instead of exact names",
 }
 
 
@@ -473,7 +503,111 @@ RETRY_NOTES = {
         "It contained block IDs or text the code produces instead of a description of the code. Describe what "
         "the code does, without block IDs."
     ),
+    "lacks_specifics": "Its summary named none of the values that decide what the code does. Name them.",  # flag only
+    "vague_items": (
+        "Its lists used vague labels. List exact names, keys, endpoints or values, or leave a list empty."
+    ),
 }
+
+
+# ------------------------------------------------------------------------------------------------------------
+# Specificity: deterministic checks that a digest names concrete things (no LLM call)
+# ------------------------------------------------------------------------------------------------------------
+
+# A number not part of an identifier or a longer number. 0, 1 and 2 are too common (indices, booleans,
+# rounding) to say anything about what a block decides.
+_NUMBER_RE = re.compile(r"(?<![\w.$])(\d+(?:\.\d+)?)(?![\w.])")
+_TRIVIAL_NUMBERS = {0.0, 1.0, 2.0}
+# A short string literal compared against: == 'X', === "X", != 'X', case 'X', in ('X', ...), 'X' == ...
+_COMPARED_STRING_RE = re.compile(
+    r"""(?:[!=]==?|\bcase\b|\bin\b)\s*[(\[]?\s*(['"])([^'"\n]{1,40})\1|(['"])([^'"\n]{1,40})\3\s*[!=]==?"""
+)
+MAX_DECIDING_VALUES = 8
+
+
+def deciding_values(code: str) -> list[str]:
+    """Literal values a block's behavior depends on: non-trivial numbers and strings it compares against."""
+    found: list[str] = []
+    for m in _COMPARED_STRING_RE.finditer(code):
+        found.append(m.group(2) or m.group(4))
+    for m in _NUMBER_RE.finditer(code):
+        if float(m.group(1)) not in _TRIVIAL_NUMBERS:
+            found.append(m.group(1))
+    return list(dict.fromkeys(v for v in found if v.strip()))[:MAX_DECIDING_VALUES]
+
+
+def format_values(values: Sequence[str]) -> str:
+    """Values for a prompt line: strings quoted; a factor below 1 also as a percentage, since small models
+    misread `x * 0.8` as an 80% discount."""
+    out: list[str] = []
+    for v in values:
+        try:
+            x = float(v)
+        except ValueError:
+            out.append(f"'{v}'")
+            continue
+        if 0 < x < 1:
+            out.append(f"{v} (= {round(x * 100, 4):g}%; as a price factor, {round((1 - x) * 100, 4):g}% off)")
+        else:
+            out.append(v)
+    return ", ".join(out)
+
+
+# Defects only flagged, never retried: a retry rarely fixes them on small models and costs a full draft.
+# lacks_specifics: measured on qwen2.5-coder:7b, 5 of 7 retried summaries still named no value.
+FLAG_ONLY_DEFECTS = frozenset({"lacks_specifics"})
+
+
+def _numbers_in(text: str) -> set[float]:
+    return {float(m.group(1)) for m in _NUMBER_RE.finditer(text)}
+
+
+def mentions_value(text: str, value: str) -> bool:
+    """True when text names value: the same number (9.9 == 9.90), its percentage for a factor below 1
+    (0.8 -> 80% or 20%), or the string itself (case-insensitive)."""
+    try:
+        number = float(value)
+    except ValueError:
+        return value.lower() in text.lower()
+    numbers = _numbers_in(text)
+    if number in numbers:
+        return True
+    if 0 < number < 1:
+        return any(abs(n - round(number * 100, 6)) < 1e-6 or abs(n - round((1 - number) * 100, 6)) < 1e-6 for n in numbers)
+    return False
+
+
+# A list item that names something concrete: code punctuation, digits, quotes, snake_case, camelCase or CONSTANTS.
+_CONCRETE_ITEM_RE = re.compile(r"[$_/.()\[\]'\"0-9:<>=]|[a-z][A-Z]|\b[A-Z]{2,}\b")
+_FILLER_ITEM_RE = re.compile(r"^\s*(?:none|n/?a|null|nil|nothing|empty|-+|no\s+\w+(?:\s+\w+)?)\s*\.?\s*$", re.IGNORECASE)
+VAGUE_MIN_ITEMS = 3
+
+DIGEST_LIST_FIELDS = ("preconditions", "inputs_and_state_reads", "mutations_and_side_effects", "cross_references")
+
+
+def is_vague_item(item: str) -> bool:
+    return not _CONCRETE_ITEM_RE.search(item)
+
+
+def has_vague_items(items: Sequence[str]) -> bool:
+    """True when most list items (at least VAGUE_MIN_ITEMS in all) are plain-word labels, not exact names."""
+    items = [i for i in items if i.strip()]
+    return len(items) >= VAGUE_MIN_ITEMS and sum(map(is_vague_item, items)) * 2 > len(items)
+
+
+def clean_node(node: DigestNode) -> DigestNode:
+    """Drop filler list items ("none", "N/A", ...), blanks and duplicates. Deterministic; costs no LLM call."""
+    updates: dict[str, list[str]] = {}
+    for field in DIGEST_LIST_FIELDS:
+        items = [str(i).strip() for i in getattr(node, field)]
+        kept = list(dict.fromkeys(i for i in items if i and not _FILLER_ITEM_RE.match(i)))
+        if kept != getattr(node, field):
+            updates[field] = kept
+    return node.model_copy(update=updates) if updates else node
+
+
+def node_items(node: DigestNode) -> list[str]:
+    return [str(i) for field in DIGEST_LIST_FIELDS for i in getattr(node, field)]
 
 
 def _norm(text: str) -> str:
@@ -529,12 +663,15 @@ def summary_defects(
     context: list[str] | tuple[str, ...] = (),
     children: list[str] | tuple[str, ...] = (),
     source_text: str = "",
+    items: Sequence[str] = (),
+    values: Sequence[str] = (),
 ) -> list[str]:
     """Return the RETRY_NOTES keys of every defect found in a generated summary (empty list: no defects).
 
     context: summaries of neighbouring blocks shown to the model; children: summaries the parent was built from;
     source_text: what the summary describes (code at L1, child summaries above), so wording or block IDs that
-    genuinely occur there are not mistaken for prompt echoes or template output.
+    genuinely occur there are not mistaken for prompt echoes or template output. items: the digest's list items
+    (checked for vague labels); values: the block's deciding values, of which the summary must name one.
     """
     defects: list[str] = []
     if any(summaries_too_similar(summary, t) for t in context if t):
@@ -546,6 +683,10 @@ def summary_defects(
         defects.append("echoes_prompt")
     if any(block_id not in source_text for block_id in BLOCK_ID_RE.findall(summary)):
         defects.append("names_block_id")
+    if values and not any(mentions_value(summary, v) for v in values):
+        defects.append("lacks_specifics")
+    if has_vague_items(items):
+        defects.append("vague_items")
     return defects
 
 
@@ -553,6 +694,129 @@ def retry_note(defects: list[str]) -> str:
     """Correction appended to the user prompt of the single retry after a defective summary."""
     lines = "\n".join(f"- {RETRY_NOTES[d]}" for d in defects)
     return f"\n\nYour previous answer for this block was rejected:\n{lines}\n"
+
+
+# ==============================================================================
+# Review pass (on by default; --skip-llm-review): a separate call critiques each digest and improves it
+# ==============================================================================
+# The draft checks above catch digests that copy, echo or stay vague; they cannot tell whether a digest is
+# TRUE. Seen in a qwen2.5-coder:7b digest: code multiplying a price by 0.8 summarized as an "80% discount".
+# The review is a separate request in which the model plays a senior analyst reviewing a GENERATED summary
+# against the code (L1) or the child summaries (L2+). Measured on qwen2.5-coder:7b: as a follow-up turn in
+# the draft's own conversation the model approved every draft; reviewing "a generated summary" it corrects.
+# Reading the prompt is cheap (about 500 tokens/s on an M1, against about 10 tokens/s written), so the
+# review sends the whole checklist and the source, and the reply holds only the fields that change.
+
+# Bump whenever SYSTEM_PROMPT_REVIEW's user-prompt layout changes (the system prompt itself is hashed into the
+# generator fingerprint of reviewed digests).
+REVIEW_FORMAT_VERSION = "5"  # 5: standalone critical review; REVIEW / CODE BLOCK sections; changed fields only
+
+# Fields the review may change. Identity fields (block_id, level, source_anchors) are set by the pipeline.
+REVIEWABLE_FIELDS = (
+    "preconditions",
+    "inputs_and_state_reads",
+    "mutations_and_side_effects",
+    "cross_references",
+    "summary_intent",
+)
+
+SYSTEM_PROMPT_REVIEW = """You are a senior code analyst. You are tasked with doing a critical review of a generated summary of a
+code block and providing an improved summary. Check every field of the summary against the source:
+- Correct: every value, name, condition and effect matches the source. Check arithmetic (x * 0.8 takes 20%
+  off; it is not an 80% discount), comparisons (> versus >=), negations, and which branch leads to which
+  result. Names of functions, tables, keys, statuses and endpoints exactly as in the source.
+- Complete: the conditions, inputs, state reads, mutations, effects, references and deciding values the
+  source shows are present. summary_intent names the values that decide the behavior.
+- Specific: no vague or generic entries ("handles data", "various operations"), no filler, no duplicates,
+  nothing about code outside the source.
+Reply with one flat JSON object: "issues" lists each problem found, followed by only the fields you
+correct, each with its complete improved value (a list, or a string for summary_intent). Fields you may
+change: preconditions, inputs_and_state_reads, mutations_and_side_effects, cross_references, summary_intent.
+Example: {"issues": ["0.8 is a 20% discount, not 80%"], "summary_intent": "..."}
+If the summary has no problems, reply: {"issues": []}"""
+
+REVIEW_TASK = (
+    "Task: critically review the summary between REVIEW START and REVIEW END against the {label}, and reply "
+    "with the JSON object described."
+)
+
+
+class ReviewPatch(BaseModel):
+    """The review reply: problems found in the draft, and the corrected value of each field that changes."""
+
+    issues: list[str] = Field(default_factory=list, description="Problems found in the draft")
+    preconditions: list[str] | None = None
+    inputs_and_state_reads: list[str] | None = None
+    mutations_and_side_effects: list[str] | None = None
+    cross_references: list[str] | None = None
+    summary_intent: str | None = None
+
+    def changed_fields(self) -> dict[str, Any]:
+        """The fields the reviewer replaced (present and not empty for summary_intent)."""
+        changes = {f: getattr(self, f) for f in REVIEWABLE_FIELDS if getattr(self, f) is not None}
+        if not (changes.get("summary_intent") or "").strip():
+            changes.pop("summary_intent", None)
+        return changes
+
+    def apply_to(self, draft: DigestNode) -> DigestNode:
+        return draft.model_copy(update=self.changed_fields())
+
+
+def _review_fields(draft: DigestNode) -> str:
+    # summary_intent first: it matters most, and small models attend best to what they read first and last.
+    fields = {f: getattr(draft, f) for f in ("summary_intent", *REVIEWABLE_FIELDS[:-1])}
+    return json.dumps(fields, indent=1, ensure_ascii=False)
+
+
+def build_review_prompt(
+    draft: DigestNode,
+    *,
+    source_label: str,
+    source: str,
+    scope: str = "",
+    values: Sequence[str] = (),
+    max_tokens: int = 3000,
+) -> tuple[str, str]:
+    """The review request: the draft between REVIEW START/END, then its source between <label> START/END.
+
+    source_label: "CODE BLOCK" at Level 1, "CHILD BLOCK SUMMARIES" above. scope: the enclosing scopes of the
+    code (its spine), shown as context. The task is restated last. The source is shortened in the middle when
+    the prompt would exceed max_tokens.
+    """
+    review = _review_fields(draft)
+    values_line = f"Values in this block: {format_values(values)}\n" if values else ""
+    scope_section = f"Enclosing scopes (context, not part of the block):\n{scope.strip()}\n\n" if scope.strip() else ""
+
+    def render(body: str) -> str:
+        return (
+            f"### REVIEW START\n{review}\n### REVIEW END\n\n"
+            f"{scope_section}"
+            f"### {source_label} START\n{body}\n### {source_label} END\n"
+            f"{values_line}\n{REVIEW_TASK.format(label=source_label)}\n"
+        )
+
+    user = render(source)
+    over = estimate_tokens(f"{SYSTEM_PROMPT_REVIEW}\n{user}") - max_tokens
+    if over > 0:
+        marker = "\n... [middle of the source omitted for length] ...\n"
+        keep = max(80, len(source) - over * 4 - len(marker) - 8)
+        head = (keep * 2) // 3
+        user = render(source[:head] + marker + source[len(source) - (keep - head) :])
+    return SYSTEM_PROMPT_REVIEW, user
+
+
+def render_children(child_nodes: Sequence[DigestNode]) -> str:
+    """Child summaries as the source of a Level 2+ review: one line each, with their main reads and writes."""
+    lines = []
+    for c in child_nodes:
+        extra = []
+        if c.inputs_and_state_reads:
+            extra.append("reads: " + ", ".join(c.inputs_and_state_reads[:6]))
+        if c.mutations_and_side_effects:
+            extra.append("writes: " + ", ".join(c.mutations_and_side_effects[:6]))
+        tail = f" ({'; '.join(extra)})" if extra else ""
+        lines.append(f"- {c.block_id} [{', '.join(c.source_anchors)}]: {c.summary_intent}{tail}")
+    return "\n".join(lines)
 
 
 def _assemble_l1_user_prompt(
@@ -566,6 +830,7 @@ def _assemble_l1_user_prompt(
     forthcoming_peek: str,
     symbols: list[str],
     prev_summaries: list[str],
+    values: Sequence[str] = (),
 ) -> str:
     sym_section = "Referenced Static Symbols:\n" + ("\n".join(f"- {s}" for s in symbols) or "None")
     prev_section = PREV_BLOCKS_HEADER + "\n" + ("\n".join(f"- {s}" for s in prev_summaries) or "None")
@@ -582,7 +847,9 @@ def _assemble_l1_user_prompt(
         f"// >>> NEXT BLOCK PREVIEW (context only, NOT part of {block_id}) <<<\n"
         f"{forthcoming_peek}\n\n"
         f"{sym_section}\n\n"
-        f"{prev_section}\n"
+        f"{prev_section}\n\n"
+        + (f"Values in this block: {format_values(values)}\n" if values else "")
+        + f"Task: summarize only {block_id} (lines L{line_start}-L{line_end}) as the JSON object described.\n"
     )
 
 
@@ -630,6 +897,8 @@ def build_l1_prompt(
     raw_code = packet.raw_code
     peek = cap_peek(packet.forthcoming_peek) if include_peek else "// [Omitted]"
     hint = (domain_hint or "")[:240]
+    # Listed in the prompt (cheap to read) so the model names them without a retry (expensive to write).
+    values = deciding_values(packet.raw_code)
 
     def current_prompt() -> str:
         return _assemble_l1_user_prompt(
@@ -643,6 +912,7 @@ def build_l1_prompt(
             forthcoming_peek=peek,
             symbols=symbols,
             prev_summaries=prev_summaries,
+            values=values,
         )
 
     def total_tokens(up: str) -> int:
@@ -687,6 +957,7 @@ def build_l1_prompt(
             forthcoming_peek=peek,
             symbols=symbols,
             prev_summaries=prev_summaries,
+            values=values,
         )
         marker = "\n/* ... [oversized leaf truncated for token gate] ... */\n"
         max_total_chars = max_tokens * 4
@@ -737,6 +1008,11 @@ def build_higher_level_prompt(
     ]
 
     indent: int | None = 2
+    task = (
+        "Task: state the responsibility of the whole file as the JSON object described."
+        if is_root
+        else f"Task: summarize what the {len(child_dicts)} Active Child Blocks do together as {target_block_id}."
+    )
 
     def render() -> str:
         serialized = (
@@ -752,7 +1028,8 @@ def build_higher_level_prompt(
             f"Previous Batch Summary (context only, a different part of the file): {prev_sum or 'None'}\n"
             f"Forthcoming Sibling Summary (context only, a different part of the file): {forth_sum or 'None'}\n\n"
             f"Active Child Blocks to Synthesize ({len(child_dicts)} blocks):\n"
-            f"{serialized}\n"
+            f"{serialized}\n\n"
+            f"{task}\n"
         )
 
     def total_tokens(up: str) -> int:

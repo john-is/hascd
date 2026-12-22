@@ -53,6 +53,12 @@ EXPECTED_PROMPT_SHA: dict[str, str] = {
     "2": "5ac9403732ea45ddc476d3997c5c5e548e0f393220ebf7b498b277cd74e37866",
     # 3: L2+ prompt asks for synthesis (with example); defective summaries get one corrective retry.
     "3": "d9b66b32ea5de36e98371260b013fccf6d4adc3c1deece6d07530b2423f7e81e",
+    # 4: every prompt asks for concrete, brief list items and no generic or repeated entries.
+    "4": "09c17c66f148d98478ac566d60f55dcbe63446bd021a25c01e97c0087e6263ff",
+    # 5: shorter prompts; each user prompt ends with a one-line task; specificity checks and filler cleanup.
+    "5": "63becc826efec6b5f8911090975b884e3797d55d5e8ee55d31f53873d9890566",
+    # 6: the L1 prompt lists the block's deciding values before the task line.
+    "6": "6e13a8e0e5de7cdc1ab24061523e1c5f1b759676f51141122a7ee32b8c840476",
 }
 
 EXPECTED_ALGORITHM_SHA: dict[str, str] = {

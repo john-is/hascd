@@ -21,6 +21,7 @@ from hascd.digester_loop import (
     SYSTEM_PROMPT_L2_PLUS,
     SYSTEM_PROMPT_ROOT,
     MockLLMClient,
+    deciding_values,
     restated_fraction,
     retry_note,
     source_shares,
@@ -138,6 +139,13 @@ def _tag(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
+def _active_value(user_prompt: str) -> str:
+    """One deciding value of the active code block ("" above Level 1), so fake summaries name one."""
+    m = re.search(r">>> ACTIVE BLOCK START[^\n]*\n(.*?)\n// >>> ACTIVE BLOCK END", user_prompt, re.DOTALL)
+    values = deciding_values(m.group(1)) if m else []
+    return f" (value {values[0]})" if values else ""
+
+
 class _SloppyModel(MockLLMClient):
     """Lists children at Level 2+ and emits template text at Level 1, unless told why that was rejected."""
 
@@ -154,10 +162,11 @@ class _SloppyModel(MockLLMClient):
         block_id = re.search(r"Target Block ID: (\S+)", user_prompt).group(1)  # type: ignore[union-attr]
         level = int(re.search(r"Level: (\d+)", user_prompt).group(1))  # type: ignore[union-attr]
         corrected = "Your previous answer for this block was rejected" in user_prompt and not self.stubborn
+        value = _active_value(user_prompt)
         if corrected:
-            summary = f"Purpose {_tag(block_id)}"
+            summary = f"Purpose {_tag(block_id)}{value}"
         elif level == 1:
-            summary = f"Executes core statements for active block {block_id}, step {_tag(block_id)}."
+            summary = f"Executes core statements for active block {block_id}, step {_tag(block_id)}{value}."
         else:
             children = re.findall(r'"summary_intent": "([^"]*)"', user_prompt)
             summary = " ".join(children)
@@ -170,7 +179,8 @@ def _run(tmp_path: Path, model: _SloppyModel) -> tuple[dict, list[dict]]:
         shutil.copy(FIXTURE, src)
     db = DigestDatabase(str(tmp_path / "d.sqlite"))
     try:
-        res = run_pipeline_with_incremental_cache(str(src), db, model, max_active_tokens=120, max_prompt_tokens=3000)
+        # These tests count the draft and retry calls only; the review pass has its own suite.
+        res = run_pipeline_with_incremental_cache(str(src), db, model, max_active_tokens=120, max_prompt_tokens=3000, review=False)
         return res, [dict(n) for n in db.get_all_nodes(res["snapshot_id"])]
     finally:
         db.close()

@@ -66,8 +66,10 @@ def test_l1_prompt_labels_context_and_caps_the_preview() -> None:
     assert f"next_line_{PEEK_MAX_LINES - 1}();" in user
     assert f"next_line_{PEEK_MAX_LINES}();" not in user, "a 12-line preview of a 2-line block invited hallucination"
     assert "[preview truncated]" in user
-    assert "ONLY the code between ACTIVE BLOCK START and ACTIVE BLOCK END" in SYSTEM_PROMPT_L1
-    assert "concrete values" in SYSTEM_PROMPT_L1
+    assert "only the code between ACTIVE BLOCK START and ACTIVE BLOCK END" in SYSTEM_PROMPT_L1
+    assert "values that decide its behavior" in SYSTEM_PROMPT_L1
+    # The task is restated last, right after the code, for models with a short attention span.
+    assert user.rstrip().endswith("as the JSON object described.")
 
 
 def test_short_preview_is_kept_whole_and_can_be_omitted() -> None:
@@ -82,7 +84,8 @@ def test_higher_level_prompt_labels_sibling_summaries_as_other_parts() -> None:
     child = DigestNode(block_id="L1_B001", level=1, source_anchors=["L1-L5"], summary_intent="Sets rates.")
     _, user = build_higher_level_prompt("L2_B002", 2, [child], previous_summary="Handles B2B orders.")
     assert "Previous Batch Summary (context only, a different part of the file): Handles B2B orders." in user
-    assert "never repeat or paraphrase them" in SYSTEM_PROMPT_L2_PLUS
+    assert "describe other parts of the file: do not describe them" in SYSTEM_PROMPT_L2_PLUS
+    assert user.rstrip().endswith("Task: summarize what the 1 Active Child Blocks do together as L2_B002.")
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +134,8 @@ def test_copied_summaries_are_regenerated_without_context(tmp_path: Path) -> Non
     db = DigestDatabase(str(tmp_path / "d.sqlite"))
     model = _CopyingModel()
     try:
-        res = run_pipeline_with_incremental_cache(str(src), db, model, max_active_tokens=120)
+        # These tests count the draft and retry calls only; the review pass has its own suite.
+        res = run_pipeline_with_incremental_cache(str(src), db, model, max_active_tokens=120, review=False)
         nodes = db.get_all_nodes(res["snapshot_id"])
         summaries = [n["summary_intent"] for n in nodes]
         assert all(s.startswith("Unique: ") for s in summaries), summaries

@@ -8,17 +8,18 @@ import argparse
 import json
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from hascd import __version__
+from hascd import __version__, api
+from hascd.api import HascdError
 from hascd.digester_loop import (
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_TIMEOUT,
     DEFAULT_OLLAMA_MODEL,
     DEFAULT_OLLAMA_URL,
     DEFAULT_OPENAI_URL,
-    DEFECT_LABELS,
     LLMClient,
     MockLLMClient,
     OpenAILLMClient,
@@ -32,65 +33,27 @@ from hascd.embeddings import (
     EmbeddingError,
     build_embedding_client,
     embed_snapshots,
-    embedding_coverage,
-    reciprocal_rank_fusion,
-    referenced_embedding_hashes,
-    vector_search,
 )
 from hascd.incremental_sync import (
     NoCodeToDigestError,
     run_pipeline_with_incremental_cache,
 )
-from hascd.language_profiles import PROFILES, get_parser_and_profile, is_supported_file
-from hascd.storage_db import AmbiguousFileError, DigestDatabase
-from hascd.symbol_indexer import extract_file_symbols
+from hascd.language_profiles import PROFILES, is_supported_file
+from hascd.storage_db import DigestDatabase
 
 DEFAULT_DB_PATH = ".generated/hascd/code_digests.sqlite"
 SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".generated", "dist", "build", ".pytest_cache"}
 DB_HELP = "Path to SQLite database"
 FILE_HELP = "Target file path"
+JSON_HELP = "Print the result as one JSON object on stdout (errors too); diagnostics stay on stderr"
 # Directory digests skip files shorter than this unless --min-lines says otherwise.
 DEFAULT_DIR_MIN_LINES = 300
 SUBCOMMANDS = {"digest", "overview", "inspect", "line", "search", "symbols", "embed"}
 EMBED_URL_HELP = f"Ollama /api/embed URL (default: $HASCD_EMBED_URL or {DEFAULT_EMBED_URL})"
-# Each search fetches this many times --limit candidates per method before fusing them.
-HYBRID_CANDIDATE_FACTOR = 4
 
 
 def _resolve_default_db() -> str:
     return os.environ.get("HASCD_DB") or DEFAULT_DB_PATH
-
-
-def _print_ambiguous(err: AmbiguousFileError) -> None:
-    print(f"Error: '{err.query}' matches multiple digested files; pass a longer path:", file=sys.stderr)
-    for cand in err.candidates:
-        print(f"  - {cand}", file=sys.stderr)
-
-
-def _resolve_snapshot_or_report(db: DigestDatabase, file_arg: str) -> dict[str, Any] | None:
-    """Resolve a snapshot for a CLI file argument, printing an error to stderr when none (or several) match."""
-    try:
-        snap = db.resolve_snapshot_for_file(file_arg)
-    except AmbiguousFileError as err:
-        _print_ambiguous(err)
-        return None
-    if not snap:
-        print(f"No snapshot found for '{file_arg}'. Run `hascd digest {file_arg}` first.", file=sys.stderr)
-    elif snap.get("is_stale"):
-        print(
-            f"Warning: '{file_arg}' has changed since it was digested (snapshot #{snap['snapshot_id']}); "
-            f"line numbers and summaries may not match the file. Run `hascd digest {file_arg}` to refresh.",
-            file=sys.stderr,
-        )
-    return snap
-
-
-def _quality_warning(flags: str | None) -> str:
-    """One-line warning for a summary whose defects survived the corrective retry ("" when it has none)."""
-    keys = [f for f in (flags or "").split(",") if f]
-    if not keys:
-        return ""
-    return "Unreliable summary: " + "; ".join(DEFECT_LABELS.get(k, k) for k in keys) + "."
 
 
 def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: str) -> None:
@@ -114,7 +77,7 @@ def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: st
     if root:
         lines.append("## Root Business Objective\n")
         lines.append(f"> {root['summary_intent']}\n")
-        if warning := _quality_warning(root.get("quality_flags")):
+        if warning := api.quality_warning(root.get("quality_flags")):
             lines.append(f"> **Warning**: {warning}\n")
 
     lines.append("## Hierarchical Node Tree\n")
@@ -127,7 +90,7 @@ def export_markdown_report(db: DigestDatabase, snapshot_id: int, output_path: st
             is_r = " **(ROOT)**" if node["is_root"] else ""
             lines.append(f"#### `{node['block_id']}` [Lines {node['line_start']}-{node['line_end']}]{is_r}")
             lines.append(f"- **Summary**: {node['summary_intent']}")
-            if warning := _quality_warning(node.get("quality_flags")):
+            if warning := api.quality_warning(node.get("quality_flags")):
                 lines.append(f"- **Warning**: {warning}")
 
             preconds = json.loads(node["preconditions_json"])
@@ -220,6 +183,17 @@ def _print_single_digest_report(file_path: str, telemetry: dict[str, Any]) -> No
         f"Summary Retries  : {telemetry.get('summary_retries', 0)} (defective summaries regenerated); "
         f"{telemetry.get('unreliable_summaries', 0)} still unreliable"
     )
+    if telemetry.get("summary_reviews"):
+        print(
+            f"Summary Reviews  : {telemetry['summary_reviews']} reviewed against their source; "
+            f"{telemetry.get('summary_corrections', 0)} corrected"
+        )
+    for kind, use in (telemetry.get("llm_usage") or {}).items():
+        if use["calls"]:
+            print(
+                f"LLM {kind.title():<13}: {use['calls']} calls, {use['prompt_tokens']} tokens in, "
+                f"{use['completion_tokens']} out, {use['seconds']:.0f} s"
+            )
     print(f"Max Hierarchy    : Level {telemetry['max_level']}")
     print("-" * 70)
     print("Root Intent Summary:")
@@ -254,8 +228,11 @@ def _digest_embedder(args: argparse.Namespace, db: DigestDatabase) -> EmbeddingC
     return build_embedding_client(model, dims, url=args.embed_url)
 
 
-def _embed_digested_file(db: DigestDatabase, embedder: EmbeddingClient, snapshot_id: int) -> bool:
-    """Embed one digested file's summaries. Returns False (after a warning) when the embedder failed."""
+def _embed_digested_file(
+    db: DigestDatabase, embedder: EmbeddingClient, snapshot_id: int, quiet: bool = False
+) -> int | None:
+    """Embed one digested file's summaries; return the number of new vectors, or None (after a warning) when
+    the embedder failed."""
     try:
         added = embed_snapshots(db, embedder, [snapshot_id])
     except EmbeddingError as err:
@@ -264,24 +241,40 @@ def _embed_digested_file(db: DigestDatabase, embedder: EmbeddingClient, snapshot
             "Vector search skips them until you run `hascd embed`. Embedding is off for the rest of this run.",
             file=sys.stderr,
         )
-        return False
+        return None
     if db.get_embedding_settings() is None:
         db.set_embedding_settings(embedder.model_name, embedder.dims)
-    size = f", {embedder.dims} dims" if embedder.dims else ""
-    print(f"Embeddings       : {added} new vector(s) ({embedder.model_name}{size})")
-    return True
+    if not quiet:
+        size = f", {embedder.dims} dims" if embedder.dims else ""
+        print(f"Embeddings       : {added} new vector(s) ({embedder.model_name}{size})")
+    return added
+
+
+def _digest_json_result(path: Path, telemetry: dict[str, Any]) -> dict[str, Any]:
+    return {"file_path": str(path), "status": "digested", **telemetry}
 
 
 def _cmd_digest(args: argparse.Namespace) -> int:
+    as_json = getattr(args, "json", False)
+    report: dict[str, Any] = {"schema_version": api.SCHEMA_VERSION, "command": "digest", "files": [], "warnings": []}
+
+    def finish(status: int, **fields: Any) -> int:
+        """Return status; with --json, first print the report (stdout carries nothing else)."""
+        if as_json:
+            _emit_json({**report, **fields, "exit_code": status})
+        return status
+
+    def fail(status: int, code: str, message: str) -> int:
+        print(f"Error: {message}", file=sys.stderr)
+        return finish(status, error={"code": code, "message": message})
+
     target_str = args.path or args.file
     if not target_str:
-        print("Error: specify a target file or directory path (e.g. `hascd digest <path>`).", file=sys.stderr)
-        return 2
+        return fail(2, "bad_argument", "specify a target file or directory path (e.g. `hascd digest <path>`).")
 
     target_path = Path(target_str)
     if not target_path.exists():
-        print(f"Error: target path not found: {target_str}", file=sys.stderr)
-        return 1
+        return fail(1, "file_not_found", f"target path not found: {target_str}")
 
     if args.min_lines is not None:
         eff_min_lines = args.min_lines
@@ -291,11 +284,17 @@ def _cmd_digest(args: argparse.Namespace) -> int:
         eff_min_lines = 0
     files = _discover_target_files(target_path, min_lines=eff_min_lines, override_lang=args.lang)
     if not files:
-        print(f"No qualifying source files (>= {eff_min_lines} lines) found under: {target_str}")
-        return 0
+        if not as_json:
+            print(f"No qualifying source files (>= {eff_min_lines} lines) found under: {target_str}")
+        report["warnings"].append(f"No qualifying source files (>= {eff_min_lines} lines) found under: {target_str}")
+        return finish(0)
 
     db = DigestDatabase(args.db)
     client = _build_llm_client(args)
+    if args.export_md and len(files) > 1:
+        note = "--export-md writes one file's report; it is skipped when digesting several files."
+        print(f"Note: {note}", file=sys.stderr)
+        report["warnings"].append(note)
     embedder = _digest_embedder(args, db)
     failures: list[tuple[Path, BaseException]] = []
     skipped: list[Path] = []
@@ -313,20 +312,24 @@ def _cmd_digest(args: argparse.Namespace) -> int:
                     max_active_tokens=args.max_active_tokens,
                     force=args.force,
                     override_lang=args.lang,
+                    review=not args.skip_llm_review,
                 )
             except KeyboardInterrupt:
                 print(f"\nInterrupted while digesting {fpath}. {resume_hint}", file=sys.stderr)
-                return 130
+                return finish(130, interrupted=str(fpath))
             except NoCodeToDigestError:
                 if not target_path.is_dir():
-                    print(f"Error: no code to digest in {fpath} (only comments or blank lines).", file=sys.stderr)
-                    return 1
+                    return fail(1, "no_code", f"no code to digest in {fpath} (only comments or blank lines).")
                 # Found by a directory walk: nothing to summarize is not a failure.
                 skipped.append(fpath)
+                report["files"].append({"file_path": str(fpath), "status": "skipped", "reason": "no code"})
                 print(f"Skipped {fpath}: no code to digest (only comments or blank lines).", file=sys.stderr)
                 continue
             except Exception as exc:  # noqa: BLE001 - one bad file must not abort a directory digest
                 failures.append((fpath, exc))
+                report["files"].append(
+                    {"file_path": str(fpath), "status": "failed", "error": {"type": type(exc).__name__, "message": str(exc)}}
+                )
                 print(f"Error digesting {fpath}: {type(exc).__name__}: {exc}", file=sys.stderr)
                 if args.fail_fast:
                     not_attempted = len(files) - idx - 1
@@ -335,19 +338,29 @@ def _cmd_digest(args: argparse.Namespace) -> int:
                     break
                 continue
             digested += 1
-            _print_single_digest_report(str(fpath), telemetry)
+            result = _digest_json_result(fpath, telemetry)
+            report["files"].append(result)
+            if not as_json:
+                _print_single_digest_report(str(fpath), telemetry)
             try:
-                if embedder is not None and not _embed_digested_file(db, embedder, telemetry["snapshot_id"]):
-                    embedder = None
+                if embedder is not None:
+                    added = _embed_digested_file(db, embedder, telemetry["snapshot_id"], quiet=as_json)
+                    if added is None:
+                        embedder = None
+                    else:
+                        result["embeddings_added"] = added
             except KeyboardInterrupt:
                 print(f"\nInterrupted while embedding {fpath}. Run `hascd embed` to finish.", file=sys.stderr)
-                return 130
+                return finish(130, interrupted=str(fpath))
             if args.export_md and len(files) == 1:
                 export_markdown_report(db, telemetry["snapshot_id"], args.export_md)
-                print(f"Exported Markdown report to: {args.export_md}")
+                result["exported_markdown"] = args.export_md
+                if not as_json:
+                    print(f"Exported Markdown report to: {args.export_md}")
     finally:
         db.close()
 
+    counts = {"digested": digested, "failed": len(failures), "skipped": len(skipped), "not_attempted": not_attempted}
     if len(files) > 1 and (failures or skipped):
         parts = [f"{len(failures)} failed"] if failures else []
         if skipped:
@@ -362,328 +375,239 @@ def _cmd_digest(args: argparse.Namespace) -> int:
         # anything else (LLM server down, invalid responses after retries) is worth retrying.
         if any(not isinstance(err, ValueError) for _, err in failures):
             print(f"{resume_hint} Fix the cause first (e.g. start the LLM server).", file=sys.stderr)
-        return 1
+        return finish(1, **counts)
+    return finish(0, **counts)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Query commands: api.py computes each result; these print it as text, or as JSON with --json
+# ---------------------------------------------------------------------------------------------------------
+
+
+def _emit_json(result: dict[str, Any]) -> None:
+    print(json.dumps(result, ensure_ascii=False, default=str))
+
+
+def _print_error(err: HascdError) -> None:
+    print(f"Error: {err.message}", file=sys.stderr)
+    for cand in err.details.get("candidates") or []:
+        print(f"  - {cand}", file=sys.stderr)
+
+
+def _run_query(
+    args: argparse.Namespace,
+    command: str,
+    compute: Callable[[], dict[str, Any]],
+    render: Callable[[dict[str, Any]], None],
+) -> int:
+    """Run one query; print its result (text or JSON) and return the exit status."""
+    as_json = getattr(args, "json", False)
+    try:
+        result = compute()
+    except HascdError as err:
+        if as_json:
+            _emit_json({"schema_version": api.SCHEMA_VERSION, "command": command, "error": err.to_dict()})
+        else:
+            _print_error(err)
+        return err.exit_code
+    if as_json:
+        _emit_json(result)
+        return 0
+    for warning in result.get("warnings", []):
+        print(f"Warning: {warning}", file=sys.stderr)
+    render(result)
     return 0
 
 
-def _cmd_overview(args: argparse.Namespace) -> int:
-    if not os.path.isfile(args.db):
-        print(f"No digest database found at '{args.db}'. Run `hascd digest <path>` first.", file=sys.stderr)
-        return 1
-
-    db = DigestDatabase(args.db)
+def _with_db(db_path: str, fn: Callable[[DigestDatabase], dict[str, Any]]) -> dict[str, Any]:
+    db = api.open_database(db_path)
     try:
-        if not args.file:
-            snaps = db.list_latest_snapshots()
-            if not snaps:
-                print("No digested file snapshots found in database.")
-                return 0
-            print(f"Digested Files ({len(snaps)}):")
-            for s in snaps:
-                summary = (s["root_summary"] or "").strip()
-                print(
-                    f"- {s['file_path']} [{s['language']}] "
-                    f"(Max Level: L{s['max_level']}, Nodes: {s['node_count']}, Commit: {str(s['git_commit_hash'])[:10]})"
-                )
-                if summary:
-                    print(f"    Root: {summary}")
-                if warning := _quality_warning(s.get("root_quality_flags")):
-                    print(f"    [!] {warning}")
-            return 0
-
-        snap = _resolve_snapshot_or_report(db, args.file)
-        if not snap:
-            return 1
-
-        snap_id = int(snap["snapshot_id"])
-        max_lvl = db.get_max_level(snap_id)
-        root = db.get_root_summary(snap_id)
-
-        print(f"File       : {snap['file_path']} [{snap['language']}]")
-        print(f"Snapshot   : #{snap_id} | Commit: {snap['git_commit_hash']} (Dirty: {snap['git_is_dirty']})")
-        print(f"Max Level  : L{max_lvl}")
-        if root:
-            print(f"Root [{root['block_id']} L{root['line_start']}-L{root['line_end']}]: {root['summary_intent']}")
-            if warning := _quality_warning(root.get("quality_flags")):
-                print(f"  [!] {warning}")
-        else:
-            print("Root       : (incomplete digest; no root node - rerun `hascd digest` to finish it)")
-
-        drill_lvl = max(1, max_lvl - 1)
-        lvl_nodes = db.get_nodes_by_level(snap_id, drill_lvl)
-        print(f"\nLevel {drill_lvl} Breakdown ({len(lvl_nodes)} blocks):")
-        for n in lvl_nodes:
-            print(f"  - {n['block_id']} [L{n['line_start']}-L{n['line_end']}]: {n['summary_intent']}")
-            if warning := _quality_warning(n.get("quality_flags")):
-                print(f"      [!] {warning}")
-        return 0
+        return fn(db)
     finally:
         db.close()
+
+
+def _print_flagged(node: dict[str, Any], indent: str) -> None:
+    if node.get("quality_warning"):
+        print(f"{indent}[!] {node['quality_warning']}")
+
+
+def _render_overview(res: dict[str, Any]) -> None:
+    if "files" in res:
+        files = res["files"]
+        if not files:
+            print("No digested file snapshots found in database.")
+            return
+        print(f"Digested Files ({len(files)}):")
+        for f in files:
+            print(
+                f"- {f['file_path']} [{f['language']}] "
+                f"(Max Level: L{f['max_level']}, Nodes: {f['node_count']}, Commit: {str(f['git_commit_hash'])[:10]})"
+            )
+            if f["root_summary"]:
+                print(f"    Root: {f['root_summary']}")
+            _print_flagged(f, "    ")
+        return
+
+    snap, root = res["file"], res["root"]
+    print(f"File       : {snap['file_path']} [{snap['language']}]")
+    print(f"Snapshot   : #{snap['snapshot_id']} | Commit: {snap['git_commit_hash']} (Dirty: {int(snap['git_is_dirty'])})")
+    print(f"Max Level  : L{res['max_level']}")
+    if root:
+        print(f"Root [{root['block_id']} L{root['line_start']}-L{root['line_end']}]: {root['summary']}")
+        _print_flagged(root, "  ")
+    else:
+        print("Root       : (incomplete digest; no root node - rerun `hascd digest` to finish it)")
+    print(f"\nLevel {res['breakdown_level']} Breakdown ({len(res['blocks'])} blocks):")
+    for n in res["blocks"]:
+        print(f"  - {n['block_id']} [L{n['line_start']}-L{n['line_end']}]: {n['summary']}")
+        _print_flagged(n, "      ")
+
+
+def _cmd_overview(args: argparse.Namespace) -> int:
+    return _run_query(args, "overview", lambda: _with_db(args.db, lambda db: api.overview(db, args.file)), _render_overview)
+
+
+def _render_inspect(res: dict[str, Any]) -> None:
+    snap, node = res["file"], res["block"]
+    is_r = " (ROOT)" if node["is_root"] else ""
+    print(f"Block         : {node['block_id']} (Level {node['level']}){is_r}")
+    print(f"File & Lines  : {snap['file_path']} [L{node['line_start']}-L{node['line_end']}]")
+    print(f"Last Modified : {node['last_modified_commit']} ({node['last_modified_time']})")
+    print(f"Summary       : {node['summary']}")
+    if node["quality_warning"]:
+        print(f"Quality       : {node['quality_warning']}")
+    for label, key in (
+        ("Preconditions", "preconditions"),
+        ("Inputs/Reads ", "inputs_and_state_reads"),
+        ("Mutations    ", "mutations_and_side_effects"),
+        ("Cross-Refs   ", "cross_references"),
+    ):
+        if node[key]:
+            print(f"{label} : {', '.join(node[key])}")
+    children = res["children"]
+    if children:
+        print(f"\nDirect Children ({len(children)}):")
+        for c in children:
+            print(f"  - {c['block_id']} [L{c['line_start']}-L{c['line_end']}]: {c['summary']}")
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    if not os.path.isfile(args.db):
-        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
-        return 1
+    return _run_query(
+        args, "inspect", lambda: _with_db(args.db, lambda db: api.inspect(db, args.file, args.block_id)), _render_inspect
+    )
 
-    db = DigestDatabase(args.db)
-    try:
-        snap = _resolve_snapshot_or_report(db, args.file)
-        if not snap:
-            return 1
 
-        snap_id = int(snap["snapshot_id"])
-        node = db.get_node(snap_id, args.block_id)
-        if not node:
-            print(f"Block '{args.block_id}' not found in snapshot #{snap_id} ({snap['file_path']}).", file=sys.stderr)
-            return 1
-
-        is_r = " (ROOT)" if node["is_root"] else ""
-        print(f"Block         : {node['block_id']} (Level {node['level']}){is_r}")
-        print(f"File & Lines  : {snap['file_path']} [L{node['line_start']}-L{node['line_end']}]")
-        print(f"Last Modified : {node['last_modified_commit']} ({node['last_modified_time']})")
-        print(f"Summary       : {node['summary_intent']}")
-        if warning := _quality_warning(node.get("quality_flags")):
-            print(f"Quality       : {warning}")
-
-        for label, col in (
-            ("Preconditions", "preconditions_json"),
-            ("Inputs/Reads ", "inputs_reads_json"),
-            ("Mutations    ", "mutations_effects_json"),
-            ("Cross-Refs   ", "cross_refs_json"),
-        ):
-            items = json.loads(node[col])
-            if items:
-                print(f"{label} : {', '.join(items)}")
-
-        children = db.get_children(snap_id, node["block_id"])
-        if children:
-            print(f"\nDirect Children ({len(children)}):")
-            for c in children:
-                print(f"  - {c['block_id']} [L{c['line_start']}-L{c['line_end']}]: {c['summary_intent']}")
-        return 0
-    finally:
-        db.close()
+def _render_line(res: dict[str, Any]) -> None:
+    print(f"Semantic Lineage for {res['file']['file_path']}:{res['line']}:")
+    for n in res["chain"]:
+        root_tag = " [ROOT]" if n["is_root"] else ""
+        commit_short = str(n["last_modified_commit"] or "")[:10]
+        print(
+            f"  [Level {n['level']}]{root_tag} {n['block_id']} (L{n['line_start']}-L{n['line_end']}, commit {commit_short}): "
+            f"{n['summary']}"
+        )
+        _print_flagged(n, "      ")
+    for note in res["notes"]:
+        print(f"  Note: {note}")
 
 
 def _cmd_line(args: argparse.Namespace) -> int:
-    if not os.path.isfile(args.db):
-        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
-        return 1
-
-    db = DigestDatabase(args.db)
-    try:
-        snap = _resolve_snapshot_or_report(db, args.file)
-        if not snap:
-            return 1
-
-        snap_id = int(snap["snapshot_id"])
-        line_no = args.line_number
-        chain = db.find_nodes_by_line(snap_id, line_no)
-        if not chain:
-            root = db.get_root_summary(snap_id)
-            covered = f" (the digest covers lines {root['line_start']}-{root['line_end']})" if root else ""
-            print(f"No digested blocks cover line {line_no} in '{snap['file_path']}'{covered}.", file=sys.stderr)
-            return 1
-
-        print(f"Semantic Lineage for {snap['file_path']}:{line_no}:")
-        for n in chain:
-            root_tag = " [ROOT]" if n["is_root"] else ""
-            commit_short = str(n["last_modified_commit"] or "")[:10]
-            print(
-                f"  [Level {n['level']}]{root_tag} {n['block_id']} (L{n['line_start']}-L{n['line_end']}, commit {commit_short}): "
-                f"{n['summary_intent']}"
-            )
-            if warning := _quality_warning(n.get("quality_flags")):
-                print(f"      [!] {warning}")
-
-        # Explain chains that look incomplete or duplicated.
-        if chain[0]["level"] > 1:
-            print(
-                f"  Note: no Level 1 block contains line {line_no}; it is outside every code block "
-                f"(e.g. a blank line, comment, or file header), so only the enclosing levels are shown."
-            )
-        by_level: dict[int, list[str]] = {}
-        for n in chain:
-            by_level.setdefault(int(n["level"]), []).append(n["block_id"])
-        for level, ids in sorted(by_level.items()):
-            if len(ids) > 1:
-                print(
-                    f"  Note: line {line_no} is shared by {len(ids)} Level {level} blocks ({', '.join(ids)}): "
-                    f"one block ends and the next begins on this line."
-                )
-        return 0
-    finally:
-        db.close()
+    return _run_query(
+        args, "line", lambda: _with_db(args.db, lambda db: api.line(db, args.file, args.line_number)), _render_line
+    )
 
 
-def _search_vectors(
-    db: DigestDatabase, args: argparse.Namespace, snapshot_ids: list[int], limit: int
-) -> tuple[list[dict[str, Any]], str]:
-    """Vector hits for args.query with the database's embedding model, or ([], reason) when unavailable."""
-    settings = db.get_embedding_settings()
-    if settings is None:
-        return [], "this database has no embeddings yet; run `hascd embed` to create them"
-    model, dims = settings
-    embedder = build_embedding_client(model, dims, url=args.embed_url)
-    try:
-        hits = vector_search(db, embedder, args.query, snapshot_ids, limit)
-    except EmbeddingError as err:
-        return [], str(err)
-    embedded, total = embedding_coverage(db, model, dims, snapshot_ids)
-    if embedded < total:
-        print(
-            f"Note: {total - embedded} of {total} blocks are not fully embedded with {model} yet, so vector "
-            "search may miss them; run `hascd embed`.",
-            file=sys.stderr,
-        )
-    return hits, ""
-
-
-def _hit_source(hit: dict[str, Any], fts_uids: set[int]) -> str:
-    parts = ["text"] if int(hit["node_uid"]) in fts_uids else []
-    if "similarity" in hit:
-        parts.append(f"{hit.get('match', 'summary')} {hit['similarity']:.2f}")
+def _hit_source(hit: dict[str, Any]) -> str:
+    parts = ["text"] if hit["text_match"] else []
+    if hit["similarity"] is not None:
+        parts.append(f"{hit['vector_match']} {hit['similarity']:.2f}")
     return " + ".join(parts)
 
 
+def _render_search(res: dict[str, Any]) -> None:
+    hits = res["hits"]
+    if not hits:
+        print(f"No matches found for query: {res['query']!r}")
+        return
+    mode = res["mode"]
+    label = {"fts": "FTS5", "vector": "Vector", "hybrid": "Hybrid (FTS5 + vector)"}[mode]
+    print(f"{label} Matches ({len(hits)}):")
+    for h in hits:
+        source = f" [{_hit_source(h)}]" if mode != "fts" else ""
+        print(
+            f"- {h['file_path']} :: {h['block_id']} (L{h['level']}, Lines {h['line_start']}-{h['line_end']})"
+            f"{source}: {h['summary']}"
+        )
+        _print_flagged(h, "    ")
+
+
 def _cmd_search(args: argparse.Namespace) -> int:
-    if not os.path.isfile(args.db):
-        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
-        return 1
+    return _run_query(
+        args,
+        "search",
+        lambda: _with_db(
+            args.db,
+            lambda db: api.search(
+                db, args.query, file=args.file, limit=args.limit, mode=args.mode, embed_url=args.embed_url
+            ),
+        ),
+        _render_search,
+    )
 
-    db = DigestDatabase(args.db)
-    try:
-        snap_id: int | None = None
-        if args.file:
-            snap = _resolve_snapshot_or_report(db, args.file)
-            if not snap:
-                return 1
-            snap_id = int(snap["snapshot_id"])
 
-        mode = args.mode
-        pool = args.limit if mode == "fts" else args.limit * HYBRID_CANDIDATE_FACTOR
-        fts_hits = [] if mode == "vector" else db.search_global_fts(args.query, snapshot_id=snap_id, limit=pool)
-        vec_hits: list[dict[str, Any]] = []
-        if mode != "fts":
-            snapshot_ids = [snap_id] if snap_id is not None else db.preferred_snapshot_ids()
-            vec_hits, problem = _search_vectors(db, args, snapshot_ids, pool)
-            if problem and mode == "vector":
-                print(f"Error: vector search unavailable: {problem}", file=sys.stderr)
-                return 1
-            if problem:
-                print(f"Note: vector search unavailable ({problem}); showing full-text matches only.", file=sys.stderr)
-                mode = "fts"
-
-        if mode == "hybrid":
-            hits = reciprocal_rank_fusion([fts_hits, vec_hits], limit=args.limit)
-        else:
-            hits = (fts_hits or vec_hits)[: args.limit]
-        if not hits:
-            print(f"No matches found for query: {args.query!r}")
-            return 0
-
-        fts_uids = {int(h["node_uid"]) for h in fts_hits}
-        label = {"fts": "FTS5", "vector": "Vector", "hybrid": "Hybrid (FTS5 + vector)"}[mode]
-        print(f"{label} Matches ({len(hits)}):")
-        for h in hits:
-            source = f" [{_hit_source(h, fts_uids)}]" if mode != "fts" else ""
-            print(
-                f"- {h['file_path']} :: {h['block_id']} (L{h['level']}, Lines {h['line_start']}-{h['line_end']})"
-                f"{source}: {h['summary_intent']}"
-            )
-            if warning := _quality_warning(h.get("quality_flags")):
-                print(f"    [!] {warning}")
-        return 0
-    finally:
-        db.close()
+def _render_embed(res: dict[str, Any]) -> None:
+    size = f"{res['dims']} dims" if res["dims"] else "native size"
+    print(
+        f"Embedded {res['added']} new text(s) (summaries and code chunks) with {res['model']} ({size}); "
+        f"{res['embedded']}/{res['total']} covered."
+    )
+    if prev := res["previous"]:
+        print(f"Search now uses {res['model']} (was {prev['model']}, dims {prev['dims'] or 'native'}).")
+    if res["pruned"] is not None:
+        print(f"Pruned {res['pruned']} vector(s) of other models or sizes, or of text no digest still contains.")
 
 
 def _cmd_embed(args: argparse.Namespace) -> int:
     """Embed every digested summary that lacks a vector; with --model/--dims, switch search to that model."""
-    if not os.path.isfile(args.db):
-        print(f"No digest database found at '{args.db}'.", file=sys.stderr)
-        return 1
-    if args.dims is not None and args.dims < 0:
-        print("Error: --dims must be 0 (model default) or positive.", file=sys.stderr)
-        return 2
-
-    db = DigestDatabase(args.db)
+    default_model, default_dims = _configured_embedding()
     try:
-        current = db.get_embedding_settings()
-        default_model, default_dims = current or _configured_embedding()
-        model = args.model or default_model
-        if args.dims is not None:
-            dims = args.dims
-        else:
-            dims = default_dims if model == default_model else 0
-        embedder = build_embedding_client(model, dims, url=args.embed_url)
-        snapshot_ids = db.preferred_snapshot_ids()
-        try:
-            added = embed_snapshots(db, embedder, snapshot_ids)
-        except EmbeddingError as err:
-            kept = f" Search keeps using {current[0]}." if current else ""
-            print(f"Error: embedding failed: {err}\nVectors finished so far are saved.{kept}", file=sys.stderr)
-            return 1
-        except KeyboardInterrupt:
-            print("\nInterrupted. Vectors finished so far are saved; rerun to continue.", file=sys.stderr)
-            return 130
-        new_settings = (embedder.model_name, embedder.dims)
-        db.set_embedding_settings(*new_settings)
-        embedded, total = embedding_coverage(db, *new_settings, snapshot_ids)
-        size = f"{embedder.dims} dims" if embedder.dims else "native size"
-        print(f"Embedded {added} new text(s) (summaries and code chunks) with {embedder.model_name} ({size}); {embedded}/{total} covered.")
-        if current and current != new_settings:
-            print(f"Search now uses {embedder.model_name} (was {current[0]}, dims {current[1] or 'native'}).")
-        if args.prune:
-            pruned = db.prune_embeddings(*new_settings, referenced_embedding_hashes(db))
-            print(f"Pruned {pruned} vector(s) of other models or sizes, or of text no digest still contains.")
-        return 0
-    finally:
-        db.close()
+        return _run_query(
+            args,
+            "embed",
+            lambda: _with_db(
+                args.db,
+                lambda db: api.embed(
+                    db,
+                    model=args.model,
+                    dims=args.dims,
+                    default_model=default_model,
+                    default_dims=default_dims,
+                    prune=args.prune,
+                    embed_url=args.embed_url,
+                ),
+            ),
+            _render_embed,
+        )
+    except KeyboardInterrupt:
+        print("\nInterrupted. Vectors finished so far are saved; rerun to continue.", file=sys.stderr)
+        return 130
+
+
+def _render_symbols(res: dict[str, Any]) -> None:
+    syms = res["symbols"]
+    print(f"Static Symbols for {res['file_path']} ({len(syms)}):")
+    for s in syms:
+        print(f"  [{s['symbol_type']}] L{s['line_start']}-L{s['line_end']}: {s['symbol_name']}")
 
 
 def _cmd_symbols(args: argparse.Namespace) -> int:
-    syms: list[dict[str, Any]] = []
-    source_label = args.file
-    p = Path(args.file)
+    def compute() -> dict[str, Any]:
+        if not os.path.isfile(args.db) or args.lang:
+            return api.symbols(None, args.file, symbol_type=args.type, lang=args.lang)
+        return _with_db(args.db, lambda db: api.symbols(db, args.file, symbol_type=args.type))
 
-    # Prefer DB if snapshot exists and no explicit --lang override was requested
-    if os.path.isfile(args.db) and not args.lang:
-        db = DigestDatabase(args.db)
-        try:
-            try:
-                snap = db.resolve_snapshot_for_file(args.file)
-            except AmbiguousFileError as err:
-                if not p.is_file():
-                    _print_ambiguous(err)
-                    return 1
-                snap = None  # The local file exists: extract from it directly below.
-            # Ignore the stored snapshot when the file on disk has changed since it was digested.
-            if snap and snap.get("is_stale"):
-                snap = None
-            if snap:
-                source_label = snap["file_path"]
-                syms = db.get_file_symbols(int(snap["snapshot_id"]), symbol_type=args.type)
-        finally:
-            db.close()
-
-    # On-the-fly zero-LLM static CST extraction if not yet in DB (or the DB copy is stale)
-    if not syms:
-        if not p.is_file():
-            print(f"Target file not found: {args.file}", file=sys.stderr)
-            return 1
-        raw_bytes = p.read_bytes()
-        parser, profile = get_parser_and_profile(str(p), override_lang=args.lang)
-        tree = parser.parse(raw_bytes)
-        syms = extract_file_symbols(raw_bytes, tree.root_node, profile)
-        if args.type:
-            syms = [s for s in syms if s["symbol_type"] == args.type]
-
-    print(f"Static Symbols for {source_label} ({len(syms)}):")
-    for s in syms:
-        print(f"  [{s['symbol_type']}] L{s.get('line_start')}-L{s.get('line_end')}: {s['symbol_name']}")
-    return 0
+    return _run_query(args, "symbols", compute, _render_symbols)
 
 
 def _add_digest_arguments(p: argparse.ArgumentParser, legacy_mode: bool = False) -> None:
@@ -708,6 +632,16 @@ def _add_digest_arguments(p: argparse.ArgumentParser, legacy_mode: bool = False)
     p.add_argument("--mock-llm", action="store_true", help="Use deterministic MockLLMClient for offline testing")
     p.add_argument("--static-only", action="store_true", help="Build static CST + symbol digest tree offline without calling an LLM")
     p.add_argument("--force", action="store_true", help="Bypass incremental cache and force full re-digestion")
+    p.add_argument("--json", action="store_true", help=JSON_HELP)
+    p.add_argument(
+        "--skip-llm-review",
+        action="store_true",
+        help=(
+            "Skip the review pass, in which the model critiques each generated digest against its source and "
+            "improves it (on by default; about doubles LLM calls). Reviewed and unreviewed digests are cached "
+            "separately."
+        ),
+    )
     p.add_argument(
         "--fail-fast",
         action="store_true",
@@ -790,6 +724,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_embed.add_argument("--prune", action="store_true", help="Delete vectors of other models/sizes and of replaced summaries")
     p_embed.add_argument("--embed-url", default=None, help=EMBED_URL_HELP)
     p_embed.add_argument("--db", default=_resolve_default_db(), help=DB_HELP)
+
+    for sub in (p_overview, p_inspect, p_line, p_search, p_symbols, p_embed):
+        sub.add_argument("--json", action="store_true", help=JSON_HELP)
 
     return parser
 

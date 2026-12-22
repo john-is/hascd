@@ -17,15 +17,26 @@ from hascd.ast_slicer import (
     slice_cst,
 )
 from hascd.digester_loop import (
+    FLAG_ONLY_DEFECTS,
     PROMPT_FORMAT_VERSION,
+    REVIEW_FORMAT_VERSION,
     SYSTEM_PROMPT_L1,
     SYSTEM_PROMPT_L2_PLUS,
+    SYSTEM_PROMPT_REVIEW,
     SYSTEM_PROMPT_ROOT,
+    USAGE_KINDS,
     LLMClient,
+    ReviewPatch,
     build_higher_level_prompt,
     build_l1_prompt,
+    build_review_prompt,
+    clean_node,
+    deciding_values,
+    node_items,
+    render_children,
     retry_note,
     summary_defects,
+    usage_snapshot,
 )
 from hascd.language_profiles import get_parser_and_profile
 from hascd.storage_db import (
@@ -51,11 +62,19 @@ def _retry_budget(max_prompt_tokens: int, note: str) -> int:
 
 
 class Generated(NamedTuple):
-    """A generated node, the number of retries it took, and the defects (summary_defects keys) it still has."""
+    """A generated node, the number of retries it took, and the defects (summary_defects keys) it still has.
+
+    prompt: the (system, user) prompt that produced node, which the review conversation continues.
+    reviewed: a review call checked the draft; issues: the problems the reviewer reported, when its changes
+    were kept (empty when the draft had none, was not reviewed, or the changes were rejected).
+    """
 
     node: DigestNode
     retries: int
     unresolved: list[str]
+    prompt: tuple[str, str]
+    reviewed: bool = False
+    issues: tuple[str, ...] = ()
 
 
 def _generate_checked(
@@ -69,21 +88,46 @@ def _generate_checked(
 
     retry_prompt(note) builds the retry prompt within the token budget left after the note; defects_of(node,
     system_prompt) lists a node's defects. The retried answer is kept unless it has more defects than the first.
+    Defects in FLAG_ONLY_DEFECTS are recorded but never retried. Filler list items are removed from every answer (clean_node) before it is checked.
     """
     sys_p, user_p = prompt
-    node = llm_client.generate_digest_node(sys_p, user_p)
+    node = clean_node(llm_client.generate_digest_node(sys_p, user_p))
     if not check_quality:
-        return Generated(node, 0, [])
+        return Generated(node, 0, [], prompt)
     defects = defects_of(node, sys_p)
-    if not defects:
-        return Generated(node, 0, [])
-    note = retry_note(defects)
+    retryable = [d for d in defects if d not in FLAG_ONLY_DEFECTS]
+    if not retryable:
+        return Generated(node, 0, defects, prompt)
+    note = retry_note(retryable)
     retry_sys, retry_user = retry_prompt(note)
-    retried = llm_client.generate_digest_node(retry_sys, retry_user + note)
+    retry_full = (retry_sys, retry_user + note)
+    retried = clean_node(llm_client.generate_digest_node(*retry_full))
     retried_defects = defects_of(retried, retry_sys)
     if len(retried_defects) <= len(defects):
-        return Generated(retried, 1, retried_defects)
-    return Generated(node, 1, defects)
+        return Generated(retried, 1, retried_defects, retry_full)
+    return Generated(node, 1, defects, prompt)
+
+
+def _review_draft(
+    llm_client: LLMClient,
+    draft: Generated,
+    review_prompt: tuple[str, str],
+    defects_of: Callable[[DigestNode, str], list[str]],
+) -> Generated:
+    """Have the model critically review the draft against its source and apply the fields it improved.
+
+    The improvements are kept unless the revised summary has more defects (copying, echoing, ...) than the draft.
+    """
+    sys_p, user_p = review_prompt
+    patch = llm_client.generate_digest_node(sys_p, user_p, ReviewPatch)
+    issues = tuple(str(i) for i in patch.issues if str(i).strip())
+    if not patch.changed_fields():
+        return draft._replace(reviewed=True)
+    revised = clean_node(patch.apply_to(draft.node))
+    revised_defects = defects_of(revised, f"{draft.prompt[0]}\n{sys_p}")
+    if len(revised_defects) > len(draft.unresolved):
+        return draft._replace(reviewed=True)
+    return draft._replace(node=revised, unresolved=revised_defects, reviewed=True, issues=issues)
 
 
 def generate_l1_node(
@@ -94,14 +138,28 @@ def generate_l1_node(
     previous_nodes: list[DigestNode],
     max_prompt_tokens: int,
     check_quality: bool,
+    review: bool = True,
 ) -> Generated:
-    """Generate the Level 1 node for packet, retrying once if its summary is defective.
+    """Generate the Level 1 node for packet, retrying once if its summary is defective, then review it.
 
     The retry drops the neighbouring context (previous summaries and next-block preview), which is what models
-    copy from, and tells the model why its answer was rejected.
+    copy from, and tells the model why its answer was rejected. The review (see _review_draft) asks the model to
+    critique its answer against the block's code and fix what is wrong, missing or vague.
     """
     context = [p.summary_intent for p in previous_nodes]
-    return _generate_checked(
+    values = deciding_values(packet.raw_code)
+
+    def defects_of(n: DigestNode, sys_p: str) -> list[str]:
+        return summary_defects(
+            n.summary_intent,
+            system_prompt=sys_p,
+            context=context,
+            source_text=packet.raw_code,
+            items=node_items(n),
+            values=values,
+        )
+
+    gen = _generate_checked(
         llm_client,
         build_l1_prompt(packet, domain_hint=domain_hint, previous_nodes=previous_nodes, max_tokens=max_prompt_tokens),
         lambda note: build_l1_prompt(
@@ -111,11 +169,20 @@ def generate_l1_node(
             max_tokens=_retry_budget(max_prompt_tokens, note),
             include_peek=False,
         ),
-        lambda n, sys_p: summary_defects(
-            n.summary_intent, system_prompt=sys_p, context=context, source_text=packet.raw_code
-        ),
+        defects_of,
         check_quality,
     )
+    if not review:
+        return gen
+    prompt = build_review_prompt(
+        gen.node,
+        source_label="CODE BLOCK",
+        source=packet.raw_code,
+        scope=packet.spine_header,
+        values=values,
+        max_tokens=max_prompt_tokens,
+    )
+    return _review_draft(llm_client, gen, prompt, defects_of)
 
 
 def generate_higher_node(
@@ -131,14 +198,27 @@ def generate_higher_node(
     max_prompt_tokens: int,
     check_quality: bool,
     is_root: bool = False,
+    review: bool = True,
 ) -> Generated:
-    """Generate a Level 2+ node from child_nodes, retrying once if its summary is defective.
+    """Generate a Level 2+ node from child_nodes, retrying once if its summary is defective, then review it.
 
     context: the sibling summaries the copy check compares against. The retry drops the sibling summaries
-    and tells the model why its answer was rejected. is_root selects the whole-file prompt.
+    and tells the model why its answer was rejected. is_root selects the whole-file prompt. The review asks
+    the model to critique its answer against the child summaries and fix what is wrong, missing or vague.
     """
     children = [c.summary_intent for c in child_nodes]
-    return _generate_checked(
+
+    def defects_of(n: DigestNode, sys_p: str) -> list[str]:
+        return summary_defects(
+            n.summary_intent,
+            system_prompt=sys_p,
+            context=context,
+            children=children,
+            source_text="\n".join(children),
+            items=node_items(n),
+        )
+
+    gen = _generate_checked(
         llm_client,
         build_higher_level_prompt(
             target_block_id=target_id,
@@ -158,15 +238,19 @@ def generate_higher_node(
             max_tokens=_retry_budget(max_prompt_tokens, note),
             is_root=is_root,
         ),
-        lambda n, sys_p: summary_defects(
-            n.summary_intent,
-            system_prompt=sys_p,
-            context=context,
-            children=children,
-            source_text="\n".join(children),
-        ),
+        defects_of,
         check_quality,
     )
+    if not review:
+        return gen
+    prompt = build_review_prompt(
+        gen.node,
+        source_label="CHILD BLOCK SUMMARIES",
+        source=render_children(child_nodes),
+        scope="This block is the whole file." if is_root else "",
+        max_tokens=max_prompt_tokens,
+    )
+    return _review_draft(llm_client, gen, prompt, defects_of)
 
 
 def compute_parent_hash(child_nodes: list[dict[str, Any]]) -> str:
@@ -204,8 +288,13 @@ def compute_generator_fingerprint(
     domain_hint: str,
     max_active_tokens: int,
     max_prompt_tokens: int,
+    review: bool = False,
 ) -> str:
-    """Hash every setting that changes digest output, so caches never mix results from different generators."""
+    """Hash every setting that changes digest output, so caches never mix results from different generators.
+
+    Reviewed digests get their own fingerprint; unreviewed ones keep the fingerprint they had before the
+    review pass existed, so existing caches stay valid.
+    """
     descriptor = {
         "client": describe_llm_client(llm_client),
         "prompt_format": PROMPT_FORMAT_VERSION,
@@ -216,6 +305,11 @@ def compute_generator_fingerprint(
         "max_active_tokens": max_active_tokens,
         "max_prompt_tokens": max_prompt_tokens,
     }
+    if review:
+        descriptor["review"] = {
+            "format": REVIEW_FORMAT_VERSION,
+            "system_prompt": hashlib.sha256(SYSTEM_PROMPT_REVIEW.encode()).hexdigest(),
+        }
     return hashlib.sha256(json.dumps(descriptor, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -343,8 +437,14 @@ def run_pipeline_with_incremental_cache(
     max_prompt_tokens: int = 3000,
     force: bool = False,
     override_lang: str | None = None,
+    review: bool = True,
 ) -> dict[str, Any]:
-    """Execute the full HASCD digestion pipeline with content-addressable incremental caching."""
+    """Execute the full HASCD digestion pipeline with content-addressable incremental caching.
+
+    review (default on): after each node is generated, a second LLM call critiques it against its source (code
+    at L1, child summaries above) and returns an improved node. Roughly doubles LLM calls. Never applied to
+    template clients (mock, static), which have nothing to review.
+    """
     p = Path(file_path)
     if not p.is_file():
         raise FileNotFoundError(f"Target source file not found: {file_path}")
@@ -363,12 +463,14 @@ def run_pipeline_with_incremental_cache(
     if not slices:
         raise NoCodeToDigestError(f"No code slices produced for file (only comments or blank lines?): {file_path}")
 
+    review = review and not getattr(llm_client, "templated_summaries", False)
     generator_fingerprint = compute_generator_fingerprint(
         llm_client,
         language=profile.name,
         domain_hint=domain_hint,
         max_active_tokens=max_active_tokens,
         max_prompt_tokens=max_prompt_tokens,
+        review=review,
     )
 
     # SQLite Snapshot Lookup before expensive git-blame / digestion when already complete
@@ -392,6 +494,8 @@ def run_pipeline_with_incremental_cache(
             "higher_hits": 0,
             "higher_misses": 0,
             "summary_retries": 0,
+            "summary_reviews": 0,
+            "summary_corrections": 0,
             "unreliable_summaries": db.count_unreliable_nodes(current_snap_id),
             "max_level": db.get_max_level(current_snap_id),
             "snapshot_id": current_snap_id,
@@ -436,10 +540,13 @@ def run_pipeline_with_incremental_cache(
         domain_hint=domain_hint,
         max_prompt_tokens=max_prompt_tokens,
         force=force,
+        review=review,
         # The root node spans the whole file, so every line (including a leading `<?php`, file header
         # comments, or trailing comments outside any code block) resolves to at least the root.
         file_line_count=max(1, source_bytes.count(b"\n") + (0 if source_bytes.endswith(b"\n") else 1)),
     )
+
+    usage_before = usage_snapshot(llm_client)
 
     # Level 1, then Level 2 to Root Synthesis
     current_level_items = run.digest_level1(packets)
@@ -452,8 +559,12 @@ def run_pipeline_with_incremental_cache(
         db.prune_stale_nodes(current_snap_id, run.valid_block_ids)
 
     root_node_info = db.get_root_summary(current_snap_id)
+    usage_after = usage_snapshot(llm_client)
     return {
         **run.counts,
+        "llm_usage": {
+            k: usage_after[k].minus(usage_before[k]).as_dict() for k in USAGE_KINDS if k in usage_after
+        },
         "unreliable_summaries": db.count_unreliable_nodes(current_snap_id),
         "max_level": curr_level - 1,
         "snapshot_id": current_snap_id,
@@ -492,6 +603,7 @@ class _DigestRun:
         max_prompt_tokens: int,
         force: bool,
         file_line_count: int,
+        review: bool = True,
     ) -> None:
         self.db = db
         self.llm_client = llm_client
@@ -505,8 +617,17 @@ class _DigestRun:
         # Template-based clients (mock, static) repeat their wording by design; only real models' summaries
         # are checked for defects (see summary_defects) and retried.
         self.check_quality = not getattr(llm_client, "templated_summaries", False)
+        self.review = review
         self.valid_block_ids: set[str] = set()
-        self.counts = {"l1_hits": 0, "l1_misses": 0, "higher_hits": 0, "higher_misses": 0, "summary_retries": 0}
+        self.counts = {
+            "l1_hits": 0,
+            "l1_misses": 0,
+            "higher_hits": 0,
+            "higher_misses": 0,
+            "summary_retries": 0,
+            "summary_reviews": 0,
+            "summary_corrections": 0,
+        }
 
     def load_level_cache(self, level: int) -> dict[str, dict[str, Any]]:
         """Reusable nodes for `level`, keyed by content hash.
@@ -528,6 +649,11 @@ class _DigestRun:
     def node_line_range(self, line_start: int, line_end: int, is_root: bool) -> tuple[int, int]:
         """Stored line range of a node: its children's span, or the whole file for the root."""
         return (1, max(self.file_line_count, line_end)) if is_root else (line_start, line_end)
+
+    def _count_generation(self, gen: Generated) -> None:
+        self.counts["summary_retries"] += gen.retries
+        self.counts["summary_reviews"] += int(gen.reviewed)
+        self.counts["summary_corrections"] += int(bool(gen.issues))
 
     # -- Level 1 ---------------------------------------------------------------------------------------------
 
@@ -573,15 +699,17 @@ class _DigestRun:
             flags = _stored_flags(cached)
             self.counts["l1_hits"] += 1
         else:
-            node, retries, flags = generate_l1_node(
+            gen = generate_l1_node(
                 self.llm_client,
                 packet,
                 domain_hint=self.domain_hint,
                 previous_nodes=previous_nodes,
                 max_prompt_tokens=self.max_prompt_tokens,
                 check_quality=self.check_quality,
+                review=self.review,
             )
-            self.counts["summary_retries"] += retries
+            node, flags = gen.node, gen.unresolved
+            self._count_generation(gen)
             node.block_id = packet.block_id
             node.level = 1
             node.source_anchors = anchors
@@ -650,7 +778,7 @@ class _DigestRun:
             forth_summary = "; ".join(
                 f"{c['block_id']}: {c['summary_intent']}" for c in next_batch if c.get("summary_intent")
             )[:360]
-            node, retries, flags = generate_higher_node(
+            gen = generate_higher_node(
                 self.llm_client,
                 target_id=target_id,
                 level=level,
@@ -662,8 +790,10 @@ class _DigestRun:
                 max_prompt_tokens=self.max_prompt_tokens,
                 check_quality=self.check_quality,
                 is_root=is_root,
+                review=self.review,
             )
-            self.counts["summary_retries"] += retries
+            node, flags = gen.node, gen.unresolved
+            self._count_generation(gen)
             node.block_id = target_id
             node.level = level
             node.source_anchors = child_ids

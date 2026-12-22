@@ -2,7 +2,7 @@
 
 [![Regression Suite](https://github.com/john-is/hascd/actions/workflows/regression.yml/badge.svg)](https://github.com/john-is/hascd/actions/workflows/regression.yml)
 
-**HASCD** digests large, monolithic, legacy multi-language source files into a **content-addressed SQLite + FTS5 hierarchy of summaries**: code-mechanics summaries per slice (L1), workflow summaries per group of slices (L2), and broader summaries above that up to a single root that states the file's responsibility. Every LLM prompt is kept within an estimated **3,000-token budget**, so the pipeline fits 7B–12B local coding models (Ollama, `llama.cpp`, `vLLM`) and AI coding agents working with tight (~16k) context windows.
+**HASCD** digests large, monolithic, legacy multi-language source files into a **content-addressed SQLite + FTS5 hierarchy of summaries**: code-mechanics summaries per slice (L1), workflow summaries per group of slices (L2), and broader summaries above that up to a single root that states the file's responsibility. Instructions are short (about 250 tokens per prompt, with the task restated after the code), and every LLM prompt is kept within an estimated **3,000-token budget**, so the pipeline fits 7B–12B local coding models (Ollama, `llama.cpp`, `vLLM`) and AI coding agents working with tight (~16k) context windows.
 
 ---
 
@@ -17,7 +17,7 @@
   - The cache is keyed by the generator too: LLM client and model, prompts, domain hint, and slicing and token settings. A `--static-only` or different-model digest is never reused for, or confused with, another generator's digest.
 - **Per-Slice Git Blame Provenance:** A single `git blame --line-porcelain` pass stamps every L1 slice with the most recent commit (SHA and timestamp) that touched its lines; higher levels inherit the newest commit among their children.
 - **Prompt Budget & Reasoning-Model Output Handling:** Prompts at every level are trimmed (symbols, previous summaries, peek, spine, and finally oversized literals) to fit the budget. Tokens are *estimated* at ~4 characters per token, so dense code or non-ASCII text can exceed the nominal budget; leave headroom in the model's context. Responses are cleaned of `<think>...</think>` blocks and markdown fences, then validated against a JSON schema, with retries on invalid output.
-- **Summary Quality Checks:** Every summary from a real model is checked for four defects: describing a neighbouring block, listing or copying its child summaries instead of summarizing them, repeating the prompt's own wording, and naming block IDs (template output rather than a description). A defective summary is regenerated once, with neighbouring context removed and the reason stated. Defects that survive the retry are stored, and `line`, `inspect`, `search`, `overview` and `--export-md` show the summary as **unreliable**. The digest report counts retries and unreliable summaries.
+- **Summary Quality Checks:** Every digest from a real model is checked, without an LLM call, for six defects: describing a neighbouring block, listing or copying its child summaries instead of summarizing them, repeating the prompt's own wording, naming block IDs (template output rather than a description), an L1 summary that names none of the block's deciding values (non-trivial numbers and compared strings, so `* 0.8` counts as named by "0.8", "80%" or "20%"), and lists made mostly of vague labels (`"user actions"`) instead of exact names. Filler list items (`"none"`, `"N/A"`) and duplicates are dropped. A defective digest is regenerated once, with neighbouring context removed and the reason stated. A summary that names no deciding value is only flagged, not regenerated: small models rarely fix it on a retry, so each L1 prompt lists the block's values up front instead (`Values in this block: 'SPRING20', 0.8 (= 80%; as a price factor, 20% off), 50`), which costs a few tokens to read. Defects that survive the retry are stored, and `line`, `inspect`, `search`, `overview` and `--export-md` show the summary as **unreliable**. The digest report counts retries and unreliable summaries.
 - **Zero-LLM Offline Mode (`--static-only` & `symbols`):** Builds CST-sliced, symbol-indexed, FTS5-searchable digests without any LLM server. Typically under a second for normal files, a few seconds for very large ones (≈3 s for a 28k-line file).
 
 ---
@@ -65,6 +65,15 @@ hascd digest src/legacy_orders.php --static-only
 - Each LLM reply may take up to 300 s before it is retried; change this with `--llm-timeout` or `HASCD_LLM_TIMEOUT`. Long summaries from a 7B model on a laptop can take more than a minute.
 - `--force` re-digests everything from scratch.
 
+**Review pass (on by default).** The quality checks catch digests that copy, echo or stay vague, not digests that are wrong (for example, `$price * 0.8` described as an "80% discount"). So after each digest the LLM writes, at every level, a separate request asks the model, as a senior code analyst, to critically review the generated summary (between `### REVIEW START` and `### REVIEW END`) against its source (between `### CODE BLOCK START` and `### CODE BLOCK END`, or the child summaries above L1). It checks for wrong values, arithmetic, conditions and names, missing reads, writes, calls and values, and vague or filler items. The model replies with the problems found and **only the fields it improves**, so a correct digest costs a reply of a few tokens. Improvements are applied unless the revised summary fails the quality checks more often than the draft. (Asked as a follow-up in the draft's own conversation, `qwen2.5-coder:7b` approved all 12 drafts of a benchmark; reviewing "a generated summary" as a separate request, it corrects them.) The digest report counts reviews and corrections, and shows LLM calls, tokens in and out, and seconds for drafts and reviews separately.
+
+The review doubles the number of LLM calls but adds little time: a local model reads prompts far faster than it writes (on an M1 with `qwen2.5-coder:7b`, about 500 tokens/s read against 10 tokens/s written), and review replies are short. Skip it with `--skip-llm-review`. Reviewed and unreviewed digests are cached separately, so switching between them never mixes the two. Static and mock digests have nothing to review.
+
+```bash
+hascd digest src/legacy_orders.php --ollama                     # draft + review
+hascd digest src/legacy_orders.php --ollama --skip-llm-review   # draft only, about half the time
+```
+
 ### 2. Navigate Top-Down (Token-Lean Agent Queries)
 
 ```bash
@@ -98,6 +107,30 @@ hascd symbols src/legacy_orders.php --type js_bridge
 3. Among those, **LLM** digests before `--static-only` ones.
 
 If the file on disk has changed since the digest being shown, `overview`, `inspect`, `line` and `search --file` print a warning to stderr; run `hascd digest` again to refresh.
+
+### 3. JSON Output
+
+Every command accepts `--json`, which prints one JSON object on stdout instead of text. Errors are JSON objects too, and the exit status stays the same.
+
+```bash
+hascd line src/legacy_orders.php 95 --json
+# {"schema_version": 1, "command": "line", "file": {"file_path": "...", "stale": false, ...},
+#  "line": 95, "chain": [{"block_id": "L1_B007", "level": 1, "line_start": 88, "line_end": 102,
+#  "summary": "...", "unreliable": false, "quality_flags": [], ...}, ...], "notes": [], "warnings": []}
+
+hascd inspect src/legacy_orders.php L9_B999 --json   # exit status 1
+# {"schema_version": 1, "command": "inspect", "error": {"code": "block_not_found", "message": "...", ...}}
+```
+
+- Every block has `block_id`, `level`, `is_root`, `line_start`, `line_end`, `summary`, `last_modified_commit`, `last_modified_time`, `unreliable`, `quality_flags` and `quality_warning`. `inspect` adds `preconditions`, `inputs_and_state_reads`, `mutations_and_side_effects` and `cross_references`.
+- Results never contain code, only line ranges, so the caller reads the exact lines itself.
+- `file.stale` is `true` when the file has changed since it was digested. Warnings that text mode prints to stderr are listed in `warnings`.
+- `search` reports the `mode` it actually used: `hybrid` falls back to `fts` when vector search is unavailable. Each hit has `text_match`, `vector_match` and `similarity`.
+- `digest --json` lists each file with its status (`digested`, `skipped` or `failed`) and its digest counts. It also gives totals and `exit_code`. Progress and errors still go to stderr.
+- Error codes: `no_database`, `not_digested`, `ambiguous_file` (with `candidates`), `block_not_found`, `line_not_covered`, `vector_unavailable`, `embedding_failed`, `file_not_found`, `no_code`, `bad_argument`.
+- `schema_version` is raised only when a field is removed or changes meaning.
+
+The same results are available in Python from `hascd.api` (`overview`, `inspect`, `line`, `search`, `symbols`, `embed`).
 
 Block IDs (`L2_B002`, …) identify blocks within one digest of a file; they can change when the file is re-digested after edits.
 
