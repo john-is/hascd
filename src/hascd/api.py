@@ -352,7 +352,10 @@ def symbols(
         if not path.is_file():
             raise HascdError("file_not_found", f"Target file not found: {file}", file=file)
         raw = path.read_bytes()
-        parser, profile = get_parser_and_profile(str(path), override_lang=lang)
+        try:
+            parser, profile = get_parser_and_profile(str(path), override_lang=lang)
+        except ValueError as err:
+            raise HascdError("unsupported_language", str(err), file=file) from err
         syms = extract_file_symbols(raw, parser.parse(raw).root_node, profile)
         if symbol_type:
             syms = [s for s in syms if s["symbol_type"] == symbol_type]

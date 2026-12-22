@@ -25,6 +25,7 @@ from hascd.digester_loop import (
     SYSTEM_PROMPT_REVIEW,
     SYSTEM_PROMPT_ROOT,
     USAGE_KINDS,
+    InvalidReplyError,
     LLMClient,
     ReviewPatch,
     build_higher_level_prompt,
@@ -64,9 +65,8 @@ def _retry_budget(max_prompt_tokens: int, note: str) -> int:
 class Generated(NamedTuple):
     """A generated node, the number of retries it took, and the defects (summary_defects keys) it still has.
 
-    prompt: the (system, user) prompt that produced node, which the review conversation continues.
-    reviewed: a review call checked the draft; issues: the problems the reviewer reported, when its changes
-    were kept (empty when the draft had none, was not reviewed, or the changes were rejected).
+    prompt: the (system, user) prompt that produced node.
+    reviewed: a review call checked the draft; corrected: the reviewer's changes were kept.
     """
 
     node: DigestNode
@@ -74,7 +74,7 @@ class Generated(NamedTuple):
     unresolved: list[str]
     prompt: tuple[str, str]
     reviewed: bool = False
-    issues: tuple[str, ...] = ()
+    corrected: bool = False
 
 
 def _generate_checked(
@@ -117,17 +117,20 @@ def _review_draft(
     """Have the model critically review the draft against its source and apply the fields it improved.
 
     The improvements are kept unless the revised summary has more defects (copying, echoing, ...) than the draft.
+    A review the model cannot put in valid JSON is skipped: the draft is already valid, so the file must not fail.
     """
     sys_p, user_p = review_prompt
-    patch = llm_client.generate_digest_node(sys_p, user_p, ReviewPatch)
-    issues = tuple(str(i) for i in patch.issues if str(i).strip())
+    try:
+        patch = llm_client.generate_digest_node(sys_p, user_p, ReviewPatch)
+    except InvalidReplyError:
+        return draft
     if not patch.changed_fields():
         return draft._replace(reviewed=True)
     revised = clean_node(patch.apply_to(draft.node))
     revised_defects = defects_of(revised, f"{draft.prompt[0]}\n{sys_p}")
     if len(revised_defects) > len(draft.unresolved):
         return draft._replace(reviewed=True)
-    return draft._replace(node=revised, unresolved=revised_defects, reviewed=True, issues=issues)
+    return draft._replace(node=revised, unresolved=revised_defects, reviewed=True, corrected=True)
 
 
 def generate_l1_node(
@@ -653,7 +656,7 @@ class _DigestRun:
     def _count_generation(self, gen: Generated) -> None:
         self.counts["summary_retries"] += gen.retries
         self.counts["summary_reviews"] += int(gen.reviewed)
-        self.counts["summary_corrections"] += int(bool(gen.issues))
+        self.counts["summary_corrections"] += int(gen.corrected)
 
     # -- Level 1 ---------------------------------------------------------------------------------------------
 

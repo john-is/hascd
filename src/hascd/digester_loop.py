@@ -71,6 +71,10 @@ def extract_json_payload(raw_text: str) -> str:
     return cleaned
 
 
+class InvalidReplyError(RuntimeError):
+    """The model answered every attempt, but never with JSON that matches the schema."""
+
+
 class LLMClient(Protocol):
     """Protocol for LLM clients generating structured DigestNodes.
 
@@ -341,6 +345,7 @@ class OpenAILLMClient:
         )
 
         last_err: Exception | None = None
+        invalid_reply = False
         for attempt in range(self.max_attempts):
             payload = {
                 "model": self.model_name,
@@ -373,6 +378,7 @@ class OpenAILLMClient:
             # OSError covers urllib's HTTPError/URLError and TimeoutError.
             except (OSError, KeyError, json.JSONDecodeError) as net_err:
                 last_err = net_err
+                invalid_reply = False
                 # Transient network/HTTP error: do NOT pollute messages with consecutive user turns
                 if attempt + 1 < self.max_attempts and self.retry_backoff > 0:
                     time.sleep(self.retry_backoff * (2 ** attempt))
@@ -383,6 +389,7 @@ class OpenAILLMClient:
                 return schema.model_validate_json(json_str)
             except (ValidationError, ValueError) as val_err:  # ValueError includes json.JSONDecodeError
                 last_err = val_err
+                invalid_reply = True
                 # Maintain strict alternating system -> user -> assistant -> user role sequence
                 messages.append({"role": "assistant", "content": content_str or "{}"})
                 messages.append(
@@ -395,7 +402,8 @@ class OpenAILLMClient:
                     }
                 )
 
-        raise RuntimeError(f"Failed to obtain valid DigestNode from LLM after {self.max_attempts} attempts: {last_err}")
+        failure = InvalidReplyError if invalid_reply else RuntimeError
+        raise failure(f"Failed to obtain valid {schema.__name__} from LLM after {self.max_attempts} attempts: {last_err}")
 
 
 # ==============================================================================
@@ -517,6 +525,9 @@ RETRY_NOTES = {
 # A number not part of an identifier or a longer number. 0, 1 and 2 are too common (indices, booleans,
 # rounding) to say anything about what a block decides.
 _NUMBER_RE = re.compile(r"(?<![\w.$])(\d+(?:\.\d+)?)(?![\w.])")
+# The same in prose, where a number may carry a currency sign or unit, or end the sentence ("over $50.").
+_PROSE_NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?!\d|\.\d)")
+_THOUSANDS_RE = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 _TRIVIAL_NUMBERS = {0.0, 1.0, 2.0}
 # A short string literal compared against: == 'X', === "X", != 'X', case 'X', in ('X', ...), 'X' == ...
 _COMPARED_STRING_RE = re.compile(
@@ -559,7 +570,7 @@ FLAG_ONLY_DEFECTS = frozenset({"lacks_specifics"})
 
 
 def _numbers_in(text: str) -> set[float]:
-    return {float(m.group(1)) for m in _NUMBER_RE.finditer(text)}
+    return {float(m.group(1)) for m in _PROSE_NUMBER_RE.finditer(_THOUSANDS_RE.sub("", text))}
 
 
 def mentions_value(text: str, value: str) -> bool:
@@ -579,7 +590,12 @@ def mentions_value(text: str, value: str) -> bool:
 
 # A list item that names something concrete: code punctuation, digits, quotes, snake_case, camelCase or CONSTANTS.
 _CONCRETE_ITEM_RE = re.compile(r"[$_/.()\[\]'\"0-9:<>=]|[a-z][A-Z]|\b[A-Z]{2,}\b")
-_FILLER_ITEM_RE = re.compile(r"^\s*(?:none|n/?a|null|nil|nothing|empty|-+|no\s+\w+(?:\s+\w+)?)\s*\.?\s*$", re.IGNORECASE)
+# "no ..." is filler only about the list itself: "no active session" is a real precondition.
+_FILLER_ITEM_RE = re.compile(
+    r"^\s*(?:none|n/?a|null|nil|nothing|empty|-+|no\s+(?:\w+\s+)?(?:pre)?(?:conditions?|inputs?|outputs?|reads?|writes?"
+    r"|mutations?|effects?|references?|calls?|changes?))\s*\.?\s*$",
+    re.IGNORECASE,
+)
 VAGUE_MIN_ITEMS = 3
 
 DIGEST_LIST_FIELDS = ("preconditions", "inputs_and_state_reads", "mutations_and_side_effects", "cross_references")
@@ -709,7 +725,7 @@ def retry_note(defects: list[str]) -> str:
 
 # Bump whenever SYSTEM_PROMPT_REVIEW's user-prompt layout changes (the system prompt itself is hashed into the
 # generator fingerprint of reviewed digests).
-REVIEW_FORMAT_VERSION = "5"  # 5: standalone critical review; REVIEW / CODE BLOCK sections; changed fields only
+REVIEW_FORMAT_VERSION = "6"  # 6: long scopes are shortened; 5: standalone critical review; REVIEW / CODE BLOCK sections; changed fields only
 
 # Fields the review may change. Identity fields (block_id, level, source_anchors) are set by the pipeline.
 REVIEWABLE_FIELDS = (
@@ -756,6 +772,9 @@ class ReviewPatch(BaseModel):
         changes = {f: getattr(self, f) for f in REVIEWABLE_FIELDS if getattr(self, f) is not None}
         if not (changes.get("summary_intent") or "").strip():
             changes.pop("summary_intent", None)
+        if not any(i.strip() for i in self.issues):
+            # Small models approve a draft by returning the whole object with empty lists: that erases nothing.
+            changes = {f: v for f, v in changes.items() if v}
         return changes
 
     def apply_to(self, draft: DigestNode) -> DigestNode:
@@ -784,6 +803,9 @@ def build_review_prompt(
     the prompt would exceed max_tokens.
     """
     review = _review_fields(draft)
+    # Deeply nested code can have more scope text than fits; the innermost scopes, at the end, matter most.
+    if len(scope) > max_tokens:  # a quarter of the budget, at 4 characters per token
+        scope = "... [outer scopes omitted for length] ...\n" + scope[-max_tokens:]
     values_line = f"Values in this block: {format_values(values)}\n" if values else ""
     scope_section = f"Enclosing scopes (context, not part of the block):\n{scope.strip()}\n\n" if scope.strip() else ""
 

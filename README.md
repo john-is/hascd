@@ -67,7 +67,7 @@ hascd digest src/legacy_orders.php --static-only
 
 **Review pass (on by default).** The quality checks catch digests that copy, echo or stay vague, not digests that are wrong (for example, `$price * 0.8` described as an "80% discount"). So after each digest the LLM writes, at every level, a separate request asks the model, as a senior code analyst, to critically review the generated summary (between `### REVIEW START` and `### REVIEW END`) against its source (between `### CODE BLOCK START` and `### CODE BLOCK END`, or the child summaries above L1). It checks for wrong values, arithmetic, conditions and names, missing reads, writes, calls and values, and vague or filler items. The model replies with the problems found and **only the fields it improves**, so a correct digest costs a reply of a few tokens. Improvements are applied unless the revised summary fails the quality checks more often than the draft. (Asked as a follow-up in the draft's own conversation, `qwen2.5-coder:7b` approved all 12 drafts of a benchmark; reviewing "a generated summary" as a separate request, it corrects them.) The digest report counts reviews and corrections, and shows LLM calls, tokens in and out, and seconds for drafts and reviews separately.
 
-The review doubles the number of LLM calls but adds little time: a local model reads prompts far faster than it writes (on an M1 with `qwen2.5-coder:7b`, about 500 tokens/s read against 10 tokens/s written), and review replies are short. Skip it with `--skip-llm-review`. Reviewed and unreviewed digests are cached separately, so switching between them never mixes the two. Static and mock digests have nothing to review.
+The review doubles the number of LLM calls but adds little time: a local model reads prompts far faster than it writes (on an M1 with `qwen2.5-coder:7b`, about 500 tokens/s read against 10 tokens/s written), and review replies are short. Skip it with `--skip-llm-review`. Reviewed and unreviewed digests are cached separately, so switching between them never mixes the two. Static and mock digests have nothing to review. If the model cannot put its review in valid JSON, the unreviewed draft is kept and is not counted as reviewed.
 
 ```bash
 hascd digest src/legacy_orders.php --ollama                     # draft + review
@@ -127,7 +127,7 @@ hascd inspect src/legacy_orders.php L9_B999 --json   # exit status 1
 - `file.stale` is `true` when the file has changed since it was digested. Warnings that text mode prints to stderr are listed in `warnings`.
 - `search` reports the `mode` it actually used: `hybrid` falls back to `fts` when vector search is unavailable. Each hit has `text_match`, `vector_match` and `similarity`.
 - `digest --json` lists each file with its status (`digested`, `skipped` or `failed`) and its digest counts. It also gives totals and `exit_code`. Progress and errors still go to stderr.
-- Error codes: `no_database`, `not_digested`, `ambiguous_file` (with `candidates`), `block_not_found`, `line_not_covered`, `vector_unavailable`, `embedding_failed`, `file_not_found`, `no_code`, `bad_argument`.
+- Error codes: `no_database`, `not_digested`, `ambiguous_file` (with `candidates`), `block_not_found`, `line_not_covered`, `vector_unavailable`, `embedding_failed`, `file_not_found`, `unsupported_language`, `no_code`, `bad_argument`.
 - `schema_version` is raised only when a field is removed or changes meaning.
 
 The same results are available in Python from `hascd.api` (`overview`, `inspect`, `line`, `search`, `symbols`, `embed`).
